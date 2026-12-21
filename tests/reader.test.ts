@@ -2,6 +2,49 @@ import { expect, test } from 'bun:test'
 import { fixture, delivery } from './fixture.ts'
 import { batch } from '../src/reader.ts'
 
+test('a single late report cannot cover two matching terminal outcomes', () => {
+  const db = fixture()
+  try {
+    const read = () => {
+      db.exec('pragma query_only=on')
+      try {
+        return batch(db, { directory: '/lab/work', after: null }, 4_000_000).items[0]
+      } finally {
+        db.exec('pragma query_only=off')
+      }
+    }
+    for (const [outcome, state, reason] of [
+      ['failed', 'error', 'failure'],
+      ['succeeded', 'completed', 'success'],
+      ['interrupted', 'cancelled', 'cancelled'],
+    ]) {
+      db.exec('savepoint turn')
+      db.run("update session_v2 set idle_outcome=? where id='c'", [outcome])
+      db.run("update session_message set data=? where session_id='c'", [JSON.stringify({ outcome })])
+      db.run("update session_message set data=? where session_id='p'", [delivery('c', state)])
+      expect(read().decision).toBe('candidate')
+      db.run("insert into session_message values('c',0,'idle',80,?)", [JSON.stringify({ outcome })])
+      expect(read()).toMatchObject({ decision: 'hold', reason: 'notice' })
+      db.run("insert into session_message values('p',0,'synthetic',90,?)", [delivery('sibling', state)])
+      expect(read().decision).toBe('hold')
+      db.run("update session_message set data=? where session_id='p' and seq=0", [
+        delivery('c', state).replace('kind=', 'bad='),
+      ])
+      expect(read().decision).toBe('hold')
+      db.run("update session_message set data=? where session_id='p' and seq=0", [delivery('c', state)])
+      expect(read()).toMatchObject({ decision: 'candidate', reason })
+      db.run("insert into session_message values('c',-1,'idle',30,?)", [JSON.stringify({ outcome })])
+      db.run("insert into session_message values('p',-1,'synthetic',40,?)", [delivery('c', state)])
+      expect(read().decision).toBe('candidate')
+      db.exec("update session_message set time_created=70 where session_id='p' and seq=0")
+      expect(read().decision).toBe('hold')
+      db.exec('rollback to turn; release turn')
+    }
+  } finally {
+    db.close()
+  }
+})
+
 test('independent vetoes and late delivery', () => {
   const db = fixture()
   try {

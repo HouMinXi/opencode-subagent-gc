@@ -1,5 +1,5 @@
 import { Database } from 'bun:sqlite'
-import { decide, type Evidence, type Item, type Notice } from './policy.ts'
+import { decide, matchesNotice, type Evidence, type Item, type Notice } from './policy.ts'
 import { capture, path, verify } from './identity.ts'
 
 const tables: Record<string, [string, string]> = {
@@ -66,6 +66,7 @@ export type Request = { directory: string; after: string | null; ids?: string[] 
 export type RecordItem = Item & { parent: string; fork: string | null }
 export type Page = { items: RecordItem[]; next: string | null }
 type Row = Omit<Evidence, 'related' | 'busy'> & {
+  prior: string
   parent: string
   fork: string | null
   related: number
@@ -77,6 +78,9 @@ type Row = Omit<Evidence, 'related' | 'busy'> & {
 const rows = `select c.id childID, c.parent_id parent, c.fork_session_id fork,
   c.time_busy busyAt, c.time_idle idleAt, c.idle_outcome outcome, c.time_updated updated,
   m.type lastType, m.time_created lastAt,
+  (select json_group_array(prev.time_created order by prev.seq) from session_message prev
+    where prev.session_id=c.id and prev.type='idle' and prev.seq<m.seq
+      and case when json_valid(prev.data) then coalesce(json_extract(prev.data,'$.outcome')=c.idle_outcome,1) else 1 end) prior,
   case when m.type='idle' and json_valid(m.data) then json_extract(m.data,'$.outcome') end lastOutcome,
   (c.parent_id<>'' and c.id<>'' and c.fork_session_id is null and c.metadata is null and c.revert is null
     and c.time_archived is null and not exists(select 1 from automation where session_id=c.id)
@@ -93,9 +97,10 @@ const rows = `select c.id childID, c.parent_id parent, c.fork_session_id fork,
     select max(seq) from session_message where session_id=c.id)
   where c.directory=? and c.workspace_id is null and c.parent_id is not null and `
 
-function messages(db: Database, parent: string, children: Set<string>) {
+function messages(db: Database, parent: string, prior: Map<string, number[]>, now: number) {
   const pending = new Set<string>()
   const latest = new Map<string, Notice>()
+  const needed = new Set(prior.keys())
   for (const { payload } of db
     .query<{ payload: string }, [string]>(
       "select payload from session_inbox where session_id=? and type='synthetic'",
@@ -111,7 +116,7 @@ function messages(db: Database, parent: string, children: Set<string>) {
       if (typeof id !== 'string' || !id) throw Error('missing child')
       pending.add(id)
     } catch {
-      return { pending: children, latest }
+      return { pending: needed, latest }
     }
   }
   const delivered = db.query<
@@ -128,11 +133,30 @@ function messages(db: Database, parent: string, children: Set<string>) {
     if (typeof n.source !== 'string' || !n.source.trim()) break
     if (n.source !== 'subagent') continue
     if (typeof n.id !== 'string' || !n.id) break
-    if (!children.has(n.id) || latest.has(n.id)) continue
+    if (!needed.has(n.id)) continue
     const line = typeof n.line === 'string' ? n.line.split('\n', 1)[0] : ''
-    latest.set(n.id, { at: n.at, state: n.state, line: line.length <= 2048 ? line : '' })
-    if (latest.size === children.size) break
+    const notice = { at: n.at, state: n.state, line: line.length <= 2048 ? line : '' }
+    const first = latest.get(n.id)
+    const earlier = prior.get(n.id)!
+    if (!first) latest.set(n.id, notice)
+    else if (first.state === notice.state && matchesNotice(n.id, notice)) {
+      const idle = earlier.at(-1)
+      if (
+        idle != null &&
+        Number.isSafeInteger(idle) &&
+        idle >= 0 &&
+        Number.isSafeInteger(n.at) &&
+        n.at > idle &&
+        n.at <= now
+      )
+        earlier.pop()
+    }
+    if (!earlier.length) needed.delete(n.id)
+    if (!needed.size) break
   }
+  // One delayed report cannot cover two matching outcomes. Sufficient reports
+  // are necessary, not proof: V2 does not persist a child turn ID on a report.
+  for (const id of needed) latest.delete(id)
   return { pending, latest }
 }
 
@@ -148,13 +172,15 @@ export function batch(db: Database, req: Request, now = Date.now()): Page {
     const list = db
       .query<Row, (string | null)[]>(rows + where + ' order by c.id limit 100')
       .all(req.directory, ...args)
-    const families = new Map<string, Set<string>>()
+    const families = new Map<string, Map<string, number[]>>()
     for (const r of list)
       if (r.related) {
-        if (!families.has(r.parent)) families.set(r.parent, new Set())
-        families.get(r.parent)!.add(r.childID)
+        if (!families.has(r.parent)) families.set(r.parent, new Map())
+        families.get(r.parent)!.set(r.childID, JSON.parse(r.prior))
       }
-    const notices = new Map([...families].map(([parent, ids]) => [parent, messages(db, parent, ids)]))
+    const notices = new Map(
+      [...families].map(([parent, prior]) => [parent, messages(db, parent, prior, now)]),
+    )
     const items = list.map((r) => {
       const family = notices.get(r.parent)
       const evidence = { ...r, related: !!r.related, busy: !!r.busy || !!family?.pending.has(r.childID) }

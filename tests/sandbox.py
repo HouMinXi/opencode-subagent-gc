@@ -409,6 +409,59 @@ class Lab:
         return rows
 
 
+def repeated_failure(lab, port, discard):
+    parent = lab.create(port, "Delayed reports")
+    lab.prompt(port, parent, "TASK_OK")
+    lab.wait_done(port, parent)
+    anchor = lab.sql("select id from session_message where session_id=? and type='user'", (parent,))[0][0]
+    path = f"session/{parent}"
+    status, _ = lab.api(port, path + "/revert/stage", {"messageID": anchor, "files": False})
+    check(status == 200, "could not pause delivery")
+    child = lab.create(port, "Repeated failure", parent)
+
+    def pending():
+        return lab.sql(
+            "select id,time_created from session_inbox where session_id=? and type='synthetic' "
+            "and json_extract(payload,'$.metadata.childID')=? and json_extract(payload,'$.metadata.state')='error' "
+            "order by enqueued_seq",
+            (parent, child),
+        )
+
+    for count in (1, 2):
+        lab.prompt(port, child, "TASK_FAIL")
+        lab.wait(lambda count=count: len(pending()) == count and lab.done(port, child), 10, "failure queued")
+    notices = pending()
+    check(not lab.reports(child) and notices[0][1] < lab.state(child)[2], "expected old report still queued")
+    expected = [row[0] for row in notices]
+    if discard:
+        cancelled = expected.pop(discard - 1)
+        status, _ = lab.api(port, f"{path}/inbox/{cancelled}", method="DELETE")
+        check(status == 204 and [r[0] for r in pending()] == expected, "wrong report cancelled")
+    check(lab.item(lab.scan(port), child)["reason"] == "busy", "pending report ignored")
+    status, _ = lab.api(port, path + "/revert", method="DELETE")
+    check(status in (200, 204), "revert did not clear")
+    lab.wait(
+        lambda: len(lab.reports(child)) == len(expected) and lab.done(port, parent), 12, "delayed delivery"
+    )
+    actual = lab.sql(
+        "select id from session_message where session_id=? and type='synthetic' order by seq", (parent,)
+    )
+    check([r[0] for r in actual] == expected and not pending(), "wrong report delivered")
+    check(lab.reports(child)[-1][2] > lab.state(child)[2], "not a late delivery")
+    item = lab.item(lab.scan(port), child)
+    pair = ("hold", "notice") if discard else ("candidate", "failure")
+    print(
+        "repeated failure: discarded",
+        discard,
+        "latest delivered",
+        discard != 2,
+        "preview",
+        item["decision"],
+        item["reason"],
+    )
+    check((item["decision"], item["reason"]) == pair, "ambiguous delivery misclassified")
+
+
 def main():
     check_isolation()
     lab = Lab()
@@ -710,11 +763,13 @@ def main():
         try:
             lab.wait_server(24131, server3)
             lab.wait_plugin(24131, True)
+            for discard in (2, 1, 0):
+                repeated_failure(lab, 24131, discard)
             parent3 = lab.create(24131, "LabJoinParent")
             lab.prompt(24131, parent3, "LAUNCH_OK")
             job = lab.wait(
                 lambda: lab.sql(
-                    "select id,status from job where kind='subagent' and session_id=?", (parent3,)
+                    "select id,notification_id from job where kind='subagent' and session_id=?", (parent3,)
                 ),
                 10,
                 "join job",
@@ -725,13 +780,16 @@ def main():
                 "join child",
             )[0][0]
             lab.wait(
-                lambda: lab.state(child3) and lab.state(child3)[0] == "succeeded",
+                lambda: (
+                    lab.state(child3) and lab.state(child3)[0] == "succeeded" and lab.state(child3)[3] is None
+                ),
                 15,
                 "join child idle succeeded",
             )
             pending = lab.sql("select count(*) from job where id=? and status='running'", (job[0],))[0][0]
             delivered = lab.reports(child3)
             if pending and not delivered:
+                prior_idle = lab.state(child3)[2]
                 check(
                     lab.sql(
                         "select id from job where session_id=? and kind='shell' and status='running'",
@@ -744,6 +802,14 @@ def main():
                 lab.wait(lambda: lab.reports(child3) and lab.done(24131, child3), 15, "join child done")
                 stj = lab.state(child3)
                 repj = lab.reports(child3)
+                check(stj[2] == prior_idle, "idle history changed after job cancellation")
+                check(
+                    lab.sql(
+                        "select id from session_message where session_id=? and type='synthetic'", (parent3,)
+                    )
+                    == [(job[1],)],
+                    "wrong job receipt",
+                )
                 out3 = lab.scan(24131)
                 itj = lab.item(out3, child3)
                 check(

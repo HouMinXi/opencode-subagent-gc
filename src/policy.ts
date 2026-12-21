@@ -33,6 +33,11 @@ export type Notice = { at: number; state: string; line: string }
 const header =
   /^<background-result kind="subagent" sessionID="([^"\r\n]+)" state="([a-z]+)" description="[^"\r\n]*">$/
 
+export function matchesNotice(childID: string, notice: Notice) {
+  const match = header.exec(notice.line)
+  return match?.[1] === childID && match[2] === notice.state && notice.state !== 'running'
+}
+
 export function decide(row: Evidence, notice: Notice | undefined, now: number): Item {
   const item = (
     reason: Item['reason'],
@@ -52,16 +57,7 @@ export function decide(row: Evidence, notice: Notice | undefined, now: number): 
     row.lastAt !== row.idleAt
   )
     return item('terminal')
-  const match = notice && header.exec(notice.line)
-  if (
-    !notice ||
-    !valid(notice.at) ||
-    notice.at <= row.idleAt ||
-    !match ||
-    match[1] !== row.childID ||
-    match[2] !== notice.state ||
-    notice.state === 'running'
-  )
+  if (!notice || !valid(notice.at) || notice.at <= row.idleAt || !matchesNotice(row.childID, notice))
     return item('notice')
   if (!valid(row.updated)) return item('invalid')
   if (row.outcome === 'failed' && notice.state === 'error') return item('failure', 'candidate')
