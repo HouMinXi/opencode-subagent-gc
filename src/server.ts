@@ -1,0 +1,125 @@
+import { isAbsolute, join, dirname } from 'node:path'
+import { realpathSync, statSync, readFileSync, lstatSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { Scope, Pool, events, type Change } from './runtime.ts'
+import { rpc, type Query, type Result } from './rpc.ts'
+
+interface Context {
+  app: { version: string }
+  location: { directory: string; workspaceID?: string }
+  options?: Record<string, unknown>
+  event: { subscribe(options: { types: string[]; signal: AbortSignal }): AsyncIterable<Change> }
+  rpc: {
+    register(
+      definition: typeof rpc,
+      handlers: { preview: (q: Query, context?: { signal: AbortSignal }) => Promise<Result> },
+    ): Promise<{ dispose(): Promise<void> }>
+  }
+}
+// Bun may re-evaluate the entry point for each location or config reload.
+const key = Symbol.for('opencode-subagent-gc.pool.v1')
+const pool = ((globalThis as typeof globalThis & { [key]?: Pool })[key] ??= new Pool())
+
+// The V2 context has no config provenance. Require an explicit local entry
+// in the user's global file, never merely an entry from the project.
+function enabled() {
+  const config = join(homedir(), '.config')
+  if (process.env.XDG_CONFIG_HOME && process.env.XDG_CONFIG_HOME !== config) return false
+  if (process.env.OPENCODE_CONFIG || process.env.OPENCODE_CONFIG_DIR || process.env.OPENCODE_CONFIG_CONTENT)
+    return false
+  const file = join(config, 'opencode/opencode.json')
+  const stat = lstatSync(file)
+  if (
+    !stat.isFile() ||
+    realpathSync(file) !== file ||
+    stat.uid !== process.getuid!() ||
+    stat.mode & 0o022 ||
+    stat.size > 2 ** 20
+  )
+    return false
+  const { plugins } = Bun.JSONC.parse(readFileSync(file, 'utf8')) as { plugins?: unknown }
+  const entry = import.meta.path
+  const packageRoot = dirname(dirname(entry))
+  return (
+    Array.isArray(plugins) &&
+    plugins.some(
+      (p) =>
+        p === entry ||
+        p === dirname(entry) ||
+        (p === packageRoot && entry === join(packageRoot, 'src/server.ts') && packageRoot !== '/'),
+    )
+  )
+}
+function local(ctx: Context) {
+  const { directory, workspaceID } = ctx.location
+  try {
+    return (
+      ctx.app.version === '2.6.6' &&
+      workspaceID == null &&
+      !Object.keys(ctx.options ?? {}).length &&
+      isAbsolute(directory) &&
+      realpathSync(directory) === directory &&
+      statSync(directory).isDirectory() &&
+      enabled()
+    )
+  } catch {
+    return false
+  }
+}
+
+export default {
+  id: rpc.id,
+  async setup(ctx: Context) {
+    const scope = local(ctx) ? new Scope(ctx.location.directory, pool) : undefined
+    let controller: AbortController | undefined
+    let retry: ReturnType<typeof setTimeout> | undefined
+    let closed = false
+    async function listen(reconnect = true) {
+      if (!scope || closed || controller) return
+      const ac = (controller = new AbortController())
+      try {
+        const stream = ctx.event.subscribe({ types: [...events], signal: ac.signal })[Symbol.asyncIterator]()
+        let next = stream.next()
+        scope.refresh()
+        while (!ac.signal.aborted) {
+          const message = await next
+          if (message.done || ac.signal.aborted) break
+          reconnect = true
+          scope.event(message.value)
+          next = stream.next()
+        }
+      } catch {
+        /* A broken stream invalidates every page from this instance. */
+      } finally {
+        ac.abort()
+        controller = undefined
+        scope.invalidate()
+        if (!closed && reconnect) retry = setTimeout(() => void listen(false), 1000)
+      }
+    }
+    const registration = await ctx.rpc
+      .register(rpc, {
+        async preview(q, context) {
+          context?.signal.throwIfAborted()
+          if (!scope || closed) return { status: 'unavailable', reason: 'offline' }
+          if (!controller && q.generation === undefined) {
+            clearTimeout(retry)
+            void listen()
+          }
+          if (!controller) return { status: 'unavailable', reason: 'offline' }
+          return scope.query(q)
+        },
+      })
+      .catch(async (err) => {
+        await scope?.dispose()
+        throw err
+      })
+    void listen()
+    return async () => {
+      closed = true
+      clearTimeout(retry)
+      controller?.abort()
+      await Promise.all([scope?.dispose(), registration.dispose()])
+    }
+  },
+}
