@@ -607,6 +607,8 @@ def recycle_checks(lab):
             more=False,
         )
         print(f"no-permit status OK: {status}", flush=True)
+        stats = lab.rpc_method(24141, "stats", {})
+        check(stats["batches"] == 0 and stats["last"] is None, "stats must start empty")
 
         parent = lab.create(24141, "RecycleParent")
         lab.prompt(24141, parent, "TASK_OK")
@@ -722,6 +724,9 @@ def recycle_checks(lab):
             "sibling disappeared from preview",
         )
         print(f"maintenance positive removal OK: {summary}", flush=True)
+        stats = lab.rpc_method(24141, "stats", {})
+        check(stats["confirmed"] == 1 and stats["last"]["summary"] == summary, "stats mismatch")
+        print(f"verified sweep statistics: {stats}", flush=True)
 
         parent_occ = lab.create(24141, "RecycleOccParent")
         lab.prompt(24141, parent_occ, "TASK_OK")
@@ -842,12 +847,14 @@ def recycle_checks(lab):
 
 
 def auto_checks(lab):
-    print("\n== auto five-minute integration ==", flush=True)
+    print("\n== adaptive auto integration ==", flush=True)
     directory = "/lab/work-auto"
     Path(directory).mkdir(parents=True, exist_ok=True)
     os.chmod(directory, 0o700)
     lab.clear_state_files()
     lab.write_permit("auto", directory)
+    permit = lab.permit_path()
+    permit.write_text(json.dumps({**json.loads(permit.read_text()), "pace": "adaptive"}))
     started = time.monotonic()
     server = lab.start_server(24151, directory)
     try:
@@ -856,7 +863,8 @@ def auto_checks(lab):
         parent = lab.create(24151, "AutoParent")
         lab.prompt(24151, parent, "TASK_OK")
         lab.wait_done(24151, parent)
-        failed = lab.failed_child(24151, "AutoFailed", parent)
+        targets = [lab.failed_child(24151, f"AutoFailed{i}", parent) for i in range(6)]
+        failed = targets[0]
         sibling = lab.success_child(24151, "AutoSibling", parent)
         preview = lab.scan(24151)
         item = lab.item(preview, failed)
@@ -877,32 +885,34 @@ def auto_checks(lab):
             more=False,
         )
         check(lab.state(failed) is not None, "auto mode accepted maintenance request")
-        lab.wait(lambda: lab.state(failed) is None, 360, "auto five-minute removal")
+
+        def stats_after(n):
+            out = lab.rpc_method(24151, "stats", {})
+            return out if out["batches"] >= n else None
+
+        first = lab.wait(lambda: stats_after(1), 360, "auto five-minute removal")
         elapsed = time.monotonic() - started
         check(elapsed >= 300, f"auto removed too early: {elapsed:.1f}s")
         check(
             lab.state(parent) is not None and lab.state(sibling) is not None,
             "auto removed parent or sibling",
         )
-        check(lab.parent_notices(parent, failed), "auto lost parent receipt")
-
-        def auto_status():
-            out = lab.status(24151)
-            return out if out.get("state") == "idle" and out.get("sent") == 1 else None
-
-        final = validate_summary(
-            lab.wait(auto_status, 10, "auto status idle"),
-            mode="auto",
-            state="idle",
-            reason="none",
-            examined=2,
-            skipped=1,
-            sent=1,
-            confirmed=1,
-            unknown=0,
-            more=False,
+        check(first["confirmed"] == 5 and first["last"]["backlog"], f"bad first batch: {first}")
+        check(sum(lab.state(c) is not None for c in targets) == 1, "first batch did not stop at five")
+        print(f"first batch after {elapsed:.1f}s: {first}, veto={veto}", flush=True)
+        second = lab.wait(lambda: stats_after(2), 145, "adaptive follow-up batch")
+        total = time.monotonic() - started
+        check(total >= 420 and total - elapsed >= 119.5, "fast batch fired too early")
+        check(second["confirmed"] == 6 and second["sent"] == 6, f"bad second batch: {second}")
+        check(
+            all(lab.state(c) is None and lab.parent_notices(parent, c) for c in targets),
+            "missing receipt or remaining target",
         )
-        print(f"auto removal OK after {elapsed:.1f}s: {final} veto={veto}", flush=True)
+        check(
+            lab.state(parent) and lab.state(sibling) and not lab.pending_path().exists(),
+            "lost controls or pending",
+        )
+        print(f"adaptive batch after {total:.1f}s: {second}", flush=True)
     finally:
         lab.stop_server(server)
         lab.clear_state_files()

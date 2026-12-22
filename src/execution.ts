@@ -1,8 +1,16 @@
 import { Worker } from 'node:worker_threads'
+import { autoWait, fastMs, lagLimitMs, nextDelay, protectMs, regularMs } from './cadence.ts'
 import { capture, verify, type Identity } from './identity.ts'
 import { hasPending, readPermit, reserve } from './permit.ts'
 import type { Check } from './recycle-worker.ts'
-import { sweep, type Mode, type Summary } from './sweep.ts'
+import { emptyMetrics, sweep, type BatchMetrics, type Mode, type Summary } from './sweep.ts'
+
+export type Stats = {
+  batches: number
+  sent: number
+  confirmed: number
+  last: (BatchMetrics & { elapsedMs: number; summary: Summary }) | null
+}
 
 export interface Sessions {
   get(input: { sessionID: string }): Promise<{
@@ -65,29 +73,55 @@ function checks(directory: string) {
 }
 
 const key = Symbol.for('opencode-subagent-gc.executing.v1')
-const lock = ((globalThis as typeof globalThis & { [key]?: { held: boolean } })[key] ??= { held: false })
-const interval = 300_000
+type SharedLock = { held: boolean; lastEnd?: number }
+const lock: SharedLock = ((globalThis as typeof globalThis & { [key]?: SharedLock })[key] ??= { held: false })
+const clock = {
+  now: () => performance.now(),
+  arm(ms: number, fire: () => Promise<void>) {
+    // Leave room for millisecond rounding; an early callback cannot run a sweep.
+    const timer = setTimeout(fire, ms + 1)
+    timer.unref()
+    return () => clearTimeout(timer)
+  },
+}
 function blank(mode: Summary['mode'], state: Summary['state'], reason: Summary['reason']): Summary {
   return { mode, state, reason, examined: 0, skipped: 0, sent: 0, confirmed: 0, unknown: 0, more: false }
 }
 
-export function executor(directory: string, sessions: Sessions | undefined, enabled: () => boolean) {
+export function executor(
+  directory: string,
+  sessions: Sessions | undefined,
+  enabled: () => boolean,
+  time = clock,
+) {
   const cursor: Record<Mode, string | null> = { auto: null, maintenance: null }
   let last: Summary | undefined
-  let timer: ReturnType<typeof setTimeout> | undefined
+  let disarm: (() => void) | undefined
   let closed = false
   let revision = 0
   let active = false
+  const stats: Stats = { batches: 0, sent: 0, confirmed: 0, last: null }
   const permit = () => (!closed && sessions && enabled() ? readPermit(directory) : undefined)
 
-  async function run(mode: Mode, signal?: AbortSignal): Promise<Summary | { state: 'busy' }> {
+  async function run(
+    mode: Mode,
+    signal?: AbortSignal,
+    expectedStamp?: string,
+  ): Promise<Summary | { state: 'busy' }> {
     if (lock.held) return { state: 'busy' }
     const auth = permit()
-    if (!sessions || !auth || auth.mode !== mode)
+    if (
+      !sessions ||
+      !auth ||
+      auth.mode !== mode ||
+      (expectedStamp !== undefined && auth.stamp !== expectedStamp)
+    )
       return blank(auth?.mode ?? 'preview', 'disabled', 'permission')
     if (hasPending()) return blank(mode, 'blocked', 'pending')
     const generation = revision
     const allowed = () => !signal?.aborted && generation === revision && permit()?.stamp === auth.stamp
+    const metrics = emptyMetrics()
+    const started = time.now()
     lock.held = active = true
     let reader: ReturnType<typeof checks> | undefined
     last = blank(mode, 'running', 'none')
@@ -125,6 +159,7 @@ export function executor(directory: string, sessions: Sessions | undefined, enab
         (s) => {
           last = { ...s }
         },
+        { metrics, now: () => time.now() },
       )
       cursor[mode] = result.after
       last = result.summary
@@ -137,31 +172,70 @@ export function executor(directory: string, sessions: Sessions | undefined, enab
           : { state: 'stopped' as const, reason: 'check' as const }),
       }
     } finally {
+      if (mode === 'auto') lock.lastEnd = time.now()
       lock.held = active = false
       reader?.close()
     }
+    stats.batches++
+    stats.sent += last.sent
+    stats.confirmed += last.confirmed
+    stats.last = { ...metrics, elapsedMs: Math.round(time.now() - started), summary: last }
     return { ...last }
   }
-  function schedule() {
-    if (closed || !sessions) return
-    timer = setTimeout(async () => {
+  // Never carry a shorter delay across a permission change, disconnect, move or
+  // another executor's batch. A callback is one opportunity, not a saved quota.
+  function schedule(delay = regularMs, fastStamp?: string) {
+    if (closed || !sessions || disarm) return
+    const due = time.now() + delay
+    const generation = revision
+    const previous = lock.lastEnd
+    const cancel = time.arm(delay, async () => {
+      if (closed || disarm !== cancel) return
+      let next = regularMs
+      let stamp: string | undefined
       try {
-        await run('auto')
+        const auth = permit()
+        if (!auth || auth.mode !== 'auto' || lock.held) return
+        const fast = fastStamp !== undefined
+        if (
+          fast &&
+          (!auth.adaptive || auth.stamp !== fastStamp || generation !== revision || previous !== lock.lastEnd)
+        )
+          return
+        const now = time.now()
+        const lag = now - due
+        // Late delivery is a pressure signal, not permission to catch up.
+        if (fast && lag >= lagLimitMs) {
+          next = protectMs
+          return
+        }
+        if (!Number.isFinite(lag) || lag < 0 || autoWait(lock.lastEnd, now, fast) > 0) return
+        const before = stats.batches
+        const result = await run('auto', undefined, auth.stamp)
+        if (!auth.adaptive || result.state === 'busy' || generation !== revision) return
+        if (result.state === 'blocked') next = protectMs
+        else if (stats.batches !== before && stats.last && permit()?.stamp === auth.stamp) {
+          next = nextDelay(stats.last, lag)
+          if (next === fastMs) stamp = auth.stamp
+        }
       } finally {
-        schedule()
+        disarm = undefined
+        schedule(next, stamp)
       }
-    }, interval)
-    timer.unref()
+    })
+    disarm = cancel
   }
   return {
-    schedule,
-    run,
+    schedule: () => schedule(),
+    run: (mode: 'maintenance', signal?: AbortSignal) => run(mode, signal),
+    stats: () => structuredClone(stats),
     cancel() {
       revision++
     },
     close() {
       closed = true
-      clearTimeout(timer)
+      disarm?.()
+      disarm = undefined
     },
     status(): Summary {
       const mode = permit()?.mode ?? 'preview'

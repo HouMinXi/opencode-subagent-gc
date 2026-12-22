@@ -1,4 +1,4 @@
-"""Check that the late-notice and subscription regressions actually fail."""
+"""Withdraw one guard at a time and require its focused regression to fail."""
 
 import os
 import re
@@ -9,45 +9,188 @@ import tempfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
+schedule = "automatic sweeps use fresh approval"
+stats = "guarded execution, concurrent"
+tail = "incomplete tail cannot request"
 cases = [
-    ("reader.ts", r"pending\.add\(id\)", "void id", "reader", "independent vetoes")
+    ("reader", "pending.add(id)", "void id", "reader", "independent vetoes"),
+    *[
+        ("runtime", f"'{event}',", "", "runtime", "live estimates")
+        for event in ("model.selected", "agent.selected", "permissions")
+    ],
+    (
+        "reader",
+        "evaluate(db, { directory, after }, now, true)",
+        "evaluate(db, { directory, after }, now, false)",
+        "early",
+        "ancestor busy spans",
+    ),
+    (
+        "reader",
+        "if (ancestorBusy(db, found.row.parent)) return 'skip'",
+        "",
+        "early",
+        "preview and final recheck",
+    ),
+    (
+        "sweep",
+        "metrics.ancestorBusy++",
+        "metrics.ineligible++",
+        "measure",
+        "skip categories partition",
+    ),
+    (
+        "sweep",
+        "rows.slice(index + 1).some(hasCandidate)",
+        "true",
+        "measure",
+        "auto cap sets backlog",
+    ),
+    ("sweep", "validCandidate(row.candidate) &&", "", "measure", tail),
+    (
+        "sweep",
+        "metrics[key] += Math.round(now() - started)",
+        "metrics[key] += 2 * Math.round(now() - started)",
+        "measure",
+        "stage clocks",
+    ),
+    ("policy", "c.noticeAt >= 0 &&", "", "measure", tail),
+    ("policy", "Number.isSafeInteger(c.noticeAt) &&", "", "measure", tail),
+    ("policy", "terminalNotices.has(c.noticeState)", "true", "measure", tail),
+    (
+        "policy",
+        "row.outcome !== terminal.outcome",
+        "false",
+        "policy",
+        "terminal x delivery",
+    ),
+    ("rpc", "s.mode !== 'preview' &&", "", "execution", stats),
+    (
+        "rpc",
+        "['idle', 'stopped', 'blocked'].includes(s.state) &&",
+        "",
+        "execution",
+        stats,
+    ),
+    (
+        "rpc",
+        "reasons.reduce((n, k) => n + Number(last[k]), 0) === s.skipped",
+        "true",
+        "execution",
+        stats,
+    ),
+    (
+        "permit",
+        "value.pace !== 'adaptive'",
+        "false",
+        "permit",
+        "adaptive pace is a strict",
+    ),
+    (
+        "cadence",
+        "elapsedMs >= 1000",
+        "elapsedMs > 1000",
+        "cadence",
+        "overload, invalid signals",
+    ),
+    ("cadence", "summary.more &&", "", "cadence", "fast only"),
+    (
+        "cadence",
+        "if (now < lastEnd) return interval",
+        "return 0",
+        "cadence",
+        "autoWait first run",
+    ),
+    (
+        "execution",
+        "setTimeout(fire, ms + 1)",
+        "setTimeout(fire, ms)",
+        "scheduling",
+        "default clock rounds",
+    ),
+    ("execution", "now: () => time.now()", "now: time.now", "scheduling", schedule),
+    (
+        "execution",
+        "if (fast && lag >= lagLimitMs)",
+        "if (false)",
+        "scheduling",
+        schedule,
+    ),
+    ("execution", "auth.stamp !== fastStamp", "false", "scheduling", schedule),
+    ("execution", "previous !== lock.lastEnd", "false", "scheduling", schedule),
+    (
+        "execution",
+        "generation !== revision || previous",
+        "previous",
+        "scheduling",
+        schedule,
+    ),
+    (
+        "execution",
+        "autoWait(lock.lastEnd, now, fast) > 0",
+        "false",
+        "scheduling",
+        schedule,
+    ),
+    ("execution", "Math.round(time.now() - started)", "0", "scheduling", schedule),
+    (
+        "execution",
+        "stats.last && permit()?.stamp === auth.stamp",
+        "stats.last",
+        "scheduling",
+        schedule,
+    ),
 ]
-for event in ("model.selected", "agent.selected", "permissions"):
-    cases.append(
-        (
-            "runtime.ts",
-            rf"""["']{re.escape(event)}["'],""",
-            "",
-            "runtime",
-            "live estimates",
-        )
+
+
+def check(lab, target, expected):
+    result = subprocess.run(
+        [sys.executable, "tests/unit.py", "test", "-t", "^" + re.escape(target)],
+        cwd=lab,
+        env={"PATH": os.environ["PATH"]},
+        capture_output=True,
+        timeout=30,
+        check=False,
+        text=True,
     )
-for source, pattern, replacement, suite, target in cases:
+    log = result.stdout + result.stderr
+    print("rc=", result.returncode, log, flush=True)
+    verdict = "fail" if expected else "pass"
+    if (
+        result.returncode != expected
+        or f"({verdict}) {target}" not in log
+        or not re.search(r"^Ran 1 test across 1 file\.", log, re.MULTILINE)
+        or not re.search(rf"^\s*{expected} fail$", log, re.MULTILINE)
+    ):
+        sys.exit(f"expected one {verdict} for {target}")
+    if expected:
+        if target == "live estimates":
+            assertion = "error: condition not met" in log
+        else:
+            assertion = re.search(
+                r"^(?:[-+] )?(?:Expected|Received)(?:[: ]|$)", log, re.MULTILINE
+            )
+        if not assertion:
+            sys.exit(f"missing behavioral assertion for {target}")
+
+
+controls = set()
+for source, anchor, replacement, suite, target in cases:
     with tempfile.TemporaryDirectory() as temp:
         lab = Path(temp)
         shutil.copytree(root / "src", lab / "src")
         (lab / "tests").mkdir()
         for file in ["unit.py", "fixture.ts", f"{suite}.test.ts"]:
             shutil.copyfile(root / "tests" / file, lab / "tests" / file)
-        path = lab / "src" / source
-        text, n = re.subn(pattern, replacement, path.read_text())
-        if n != 1:
-            sys.exit(f"expected one withdrawal point: {pattern}: {n}")
-        path.write_text(text)
-        result = subprocess.run(
-            [sys.executable, "tests/unit.py", "test", "-t", target],
-            cwd=lab,
-            env={"PATH": os.environ["PATH"]},
-            capture_output=True,
-            timeout=30,
-            check=False,
-            text=True,
-        )
-        log = result.stdout + result.stderr
-        print(pattern, "rc=", result.returncode, log, flush=True)
-        if (
-            result.returncode != 1
-            or "(fail) " + target not in log
-            or "1 fail" not in log
-        ):
-            sys.exit("withdrawal did not trip expected oracle")
+        path = lab / "src" / f"{source}.ts"
+        text = path.read_text()
+        if text.count(anchor) != 1:
+            sys.exit(f"expected one withdrawal point: {source}: {anchor}")
+        if (suite, target) not in controls:
+            print("control", suite, target, end=" ")
+            check(lab, target, 0)
+            controls.add((suite, target))
+        path.write_text(text.replace(anchor, replacement))
+        print("withdraw", source, anchor, end=" ")
+        check(lab, target, 1)
+print(f"PASS: {len(controls)} controls, {len(cases)} withdrawals")

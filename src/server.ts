@@ -3,7 +3,7 @@ import { realpathSync, statSync, readFileSync, lstatSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { Scope, Pool, events, type Change } from './runtime.ts'
 import { maintenanceInput, rpc, type Query, type Result } from './rpc.ts'
-import { executor, type Sessions } from './execution.ts'
+import { executor, type Sessions, type Stats } from './execution.ts'
 import type { Summary } from './sweep.ts'
 
 interface Context {
@@ -18,6 +18,7 @@ interface Context {
       handlers: {
         preview: (q: Query, context?: { signal: AbortSignal }) => Promise<Result>
         status: (q: unknown) => Promise<Summary>
+        stats: (q: unknown) => Promise<Stats>
         maintenance: (q: unknown, context?: { signal: AbortSignal }) => Promise<Summary | { state: 'busy' }>
       },
     ): Promise<{ dispose(): Promise<void> }>
@@ -116,6 +117,9 @@ export default {
       .register(rpc, {
         async status() {
           return execution.status()
+        },
+        async stats() {
+          return execution.stats()
         },
         async maintenance(q, context) {
           if (!maintenanceInput(q)) throw Error('invalid maintenance request')

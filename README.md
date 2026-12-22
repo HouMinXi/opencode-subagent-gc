@@ -18,11 +18,11 @@ OpenCode 2.6.6 的本地子会话清理插件。默认只预览。需要时，�
 
 仅支持 Linux、OpenCode `2.6.6`、默认本地数据目录和用户全局配置中的绝对包目录。请使用本地文件系统，不支持远程工作区或自定义数据库。不要在同一数据库上同时运行多个执行实例。只在可信环境中使用；同账号程序可以更改用户配置，其他插件也可操作会话。
 
-在自己可控的全新目录中安装，固定版本并禁用安装脚本。发布到公共 npm 后可执行以下命令：
+在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.2` 发布到公共 npm 后适用：
 
 ```sh
-npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.1" opencode-subagent-gc@0.1.0-beta.1
-realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.1/node_modules/opencode-subagent-gc"
+npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.2" opencode-subagent-gc@0.1.0-beta.2
+realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.2/node_modules/opencode-subagent-gc"
 ```
 
 也可以从已核验的 npm 压缩包解包到自己的新目录。确认该目录有 `package.json` 和 `src/server.ts`。把目录的真实绝对路径作为字符串加入 `~/.config/opencode/opencode.json` 的 `plugins` 数组，保留原有配置。不要只写文件路径、项目配置、软链或包名。不要把本插件配置为自动更新。
@@ -45,7 +45,25 @@ realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.1/node_modules/open
 }
 ```
 
-`auto` 在目录加载五分钟后首次检查。每批结束五分钟后再检查，每批最多发出 5 次删除调用。插件随目录卸载而停止，不是常驻系统服务。未加载的目录不会定时清理。
+`auto` 在目录加载五分钟后首次检查。默认每批结束五分钟后再检查，每批最多发出 5 次删除调用。插件随目录卸载而停止，不是常驻系统服务。未加载的目录不会定时清理。
+
+### 可选：积压时加速
+
+只有支持调速的版本才接受许可中的额外字段 `"pace": "adaptive"`。请使用这两个字符串原文。仅支持 `auto`，不支持维护模式。旧三字段许可不会提速。旧版 `0.1.0-beta.1` 会拒绝带此字段的许可，回退前先移除此字段。
+
+**表 1：自动回收的等待时间**（数据来源：`src/cadence.ts` 和 `src/execution.ts`，均为调度规则，不是实测耗时）
+
+| 自动批次结束后的条件 | 下次等待 |
+| --- | --- |
+| 正常结束，发出并确认 5 个，归属及复查均无跳过，当前页还看见其他候选 | 2 分钟 |
+| 批次耗时达到 1 秒、定时器迟到至少 50 毫秒、执行检查停批或结果不明 | 10 分钟，优先于加速 |
+| 其他情况，包括整页繁忙、未满额或只知道 `more=true` | 5 分钟 |
+
+这些是本地压力信号，不直接测量用户请求延迟。加速定时器迟到至少 50 毫秒时跳过该轮，等待 10 分钟。许可变更、移动或事件流断开会使已安排的加速失效。未确认凭据仍然阻止删除，等待结束不等于自动解锁。不会补发错过的批次。
+
+同一进程中共享自动批次间的最短等待。理想持续加速时每小时最多发出 150 次，首轮仍等 5 分钟。这个上限不含维护调用或递归删除，不是实测回收速度。加速会增加单位时间内遇到上述三个时序风险的机会。
+
+### 手动维护
 
 `maintenance` 需把示例中的 `mode` 改为 `maintenance`。先暂停其他写入者、客户端、代理操作和定时任务，在外部终端主动提交一批。每次最多发出 50 次删除调用。全库有执行占用、待送消息、作业或自动化记录时停止。独立端口和密码都不能保证数据库独占。不能排除其他写入者时不要执行。
 
@@ -70,6 +88,25 @@ opencode api post '/api/rpc/opencode-subagent-gc/maintenance?location%5Bdirector
 `examined` 为处理数，`skipped` 为跳过数，`sent` 为发出数，`confirmed` 为确认数，`unknown` 为未确认数。`confirmed` 只核实目标已消失，父会话和原回执仍在。它不统计或排除连带删除。
 
 `more` 为真表示可能还有记录。每轮最多检查 1,000 条，下轮重新读取。统计按批次更新，不跨进程累计。
+
+### 区分忙碌、未到期和实际回收
+
+同一目录下用空对象调用 `stats`，只读，不启动扫描。`batches`、`sent`、`confirmed` 分别累计本实例已结束的执行批次、发出数和确认数。包括自动和维护，不含未通过入口许可、已有未确认凭据、并发拒绝或正在执行的批次。卸载后清零。旧的 `status` 和 `preview` 返回格式不变。
+
+`last` 在第一批结束前为 `null`，之后含该批的 `summary` 及下列字段：
+
+**表 2：最近一批的统计字段**（数据来源：`src/sweep.ts` 和 `src/execution.ts`）
+
+| 字段 | 含义 |
+| --- | --- |
+| `ancestorBusy` | 分页时祖先忙，跳过的相关行。未读取这些行的通知，不能说它们都已到期。 |
+| `ineligible` | 其他未通过初筛的行，例如等待一小时或缺少回执。 |
+| `ownership`、`changed` | 宿主归属不符、最终复查未通过的行。四类跳过数之和等于 `summary.skipped`。 |
+| `prepared` | 成功创建的删除凭据数，可能因复查未通过而大于发出数。 |
+| `elapsedMs`、`pageMs`、`recheckMs`、`removeMs` | 批次总耗时、分页、最终复查和删除调用的累计毫秒数。总耗时还包括凭据、归属和结果核对。 |
+| `backlog` | 自动批次用满额度时，本页还有初筛通过的目标。不是下一批的删除许可。 |
+
+预览仍按子会话自身的状态、关系和通知判断。执行时按页检查完整祖先链，忙碌家族不必逐个查宿主、写凭据。这个检查只能让目标暂缓，不能让目标直接获准删除。每次删除前仍重新核实目标、回执和所有祖先。
 
 ## 停用和异常处理
 
@@ -115,8 +152,19 @@ python3 tests/unit.py run tests/readonly/observe.ts
 python3 tests/host.py
 ```
 
-第一条运行判定、文件身份、查询和故障恢复测试。第二条在临时副本分别撤掉待送检查和三项订阅。
-每次撤掉后，对应用例都应失败。检查脚本确认这四次失败后才返回零。
+第一条运行判定、文件身份、查询和故障恢复测试。以下是本版本在 Linux 上的一次运行结果，耗时随机器负载变化。
+
+执行命令：`python3 tests/unit.py`。共 108 项，108 通过，0 失败，0 跳过，耗时 21.97 秒。
+
+```text
+ 108 pass
+ 0 fail
+ 132733 expect() calls
+Ran 108 tests across 17 files. [21.97s]
+```
+
+第二条在临时副本逐项撤掉通知、订阅、祖先检查、调速许可、计时与统计等保护。
+每个选定的用例必须先在原版通过，撤掉对应保护后再按预期失败。脚本会拒绝未选中用例、替换位置不唯一或测试异常退出的结果。
 
 第三条检查只读约束和分页。脚本分别模拟删除调用、写库尝试和持久变更，要求三次都检出，再复测正常样本。
 `peakKiB` 包含测试进程、样本和工作线程的峰值内存，单位为 1024 字节。耗时包括翻页和核对结果。
@@ -125,7 +173,7 @@ python3 tests/host.py
 其他安装位置可把 `opencode-cli` 的绝对路径作为第一个参数。检查末尾是否输出 `PASS` 并返回零。
 这个测试在沙箱内停用插件后重启实验宿主，不修改日常配置。
 
-以下命令检查安装包，复跑真实五分钟定时器和时序反例。请为 `out` 选择尚不存在的输出目录。反例只修改临时测试副本，不修改安装包。
+以下命令检查安装包，复跑真实五分钟首批、两分钟加速和时序反例。请为 `out` 选择尚不存在的输出目录。反例只修改临时测试副本，不修改安装包。
 
 ```sh
 python3 tests/package.py out
@@ -139,4 +187,5 @@ python3 tests/races.py
 
 - [子会话回收设计与验收条件](docs/superpowers/specs/2026-12-21-child-session-gc-design.md)
 - [自动回收与维护窗口](docs/superpowers/specs/2026-12-22-recycle-design.md)
+- [提前过滤和可选调速](docs/superpowers/specs/2026-12-23-throughput.md)
 - [OpenCode 条件删除需求](https://github.com/anomalyco/opencode/issues/74362)

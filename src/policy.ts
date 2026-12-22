@@ -1,3 +1,33 @@
+export type Candidate = {
+  childID: string
+  parent: string
+  projectID: string
+  noticeSeq: number
+  noticeAt: number
+  noticeState: string
+  stamp: string
+}
+
+// A receipt can only cover the corresponding terminal execution outcome.
+const terminalNotices = new Map<string, { outcome: string; reason: 'success' | 'failure' | 'cancelled' }>([
+  ['completed', { outcome: 'succeeded', reason: 'success' }],
+  ['error', { outcome: 'failed', reason: 'failure' }],
+  ['cancelled', { outcome: 'interrupted', reason: 'cancelled' }],
+])
+
+export function validCandidate(c: Candidate) {
+  return (
+    !!c &&
+    typeof c === 'object' &&
+    [c.childID, c.parent, c.projectID, c.stamp].every((v) => typeof v === 'string' && v.length > 0) &&
+    Number.isSafeInteger(c.noticeSeq) &&
+    c.noticeSeq >= 0 &&
+    Number.isSafeInteger(c.noticeAt) &&
+    c.noticeAt >= 0 &&
+    terminalNotices.has(c.noticeState)
+  )
+}
+
 export const reasons = [
   'relation',
   'busy',
@@ -65,9 +95,9 @@ export function decide(row: Evidence, notice: Notice | undefined, now: number): 
   if (!notice || !valid(notice.at) || notice.at <= row.idleAt || !matchesNotice(row.childID, notice))
     return item('notice')
   if (!valid(row.updated)) return item('invalid')
-  if (row.outcome === 'failed' && notice.state === 'error') return item('failure', 'candidate')
-  if (row.outcome === 'interrupted' && notice.state === 'cancelled') return item('cancelled', 'candidate')
-  if (row.outcome !== 'succeeded' || notice.state !== 'completed') return item('invalid')
+  const terminal = terminalNotices.get(notice.state)
+  if (!terminal || row.outcome !== terminal.outcome) return item('invalid')
+  if (terminal.reason !== 'success') return item(terminal.reason, 'candidate')
   const due = Math.max(notice.at, row.updated) + 3_600_000
   return Number.isSafeInteger(due) ? item('success', now >= due ? 'candidate' : 'wait', due) : item('invalid')
 }

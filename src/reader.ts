@@ -1,6 +1,15 @@
 import { Database } from 'bun:sqlite'
 import { createHash } from 'node:crypto'
-import { decide, headerState, matchesNotice, type Evidence, type Item, type Notice } from './policy.ts'
+import {
+  decide,
+  headerState,
+  matchesNotice,
+  validCandidate,
+  type Candidate,
+  type Evidence,
+  type Item,
+  type Notice,
+} from './policy.ts'
 import { capture, path, verify } from './identity.ts'
 import { isKnownNonReport } from './non-report.ts'
 
@@ -67,15 +76,8 @@ export function openReader() {
 export type Request = { directory: string; after: string | null; ids?: string[] }
 export type RecordItem = Item & { parent: string; fork: string | null }
 export type Page = { items: RecordItem[]; next: string | null }
-export type Candidate = {
-  childID: string
-  parent: string
-  projectID: string
-  noticeSeq: number
-  noticeAt: number
-  noticeState: string
-  stamp: string
-}
+export type { Candidate } from './policy.ts'
+export type PageRow = { childID: string; candidate?: Candidate; ancestorBusy?: boolean }
 type Row = Omit<Evidence, 'related' | 'busy'> & {
   prior: string
   parent: string
@@ -221,11 +223,17 @@ function messages(
 
 type Evaluated = {
   row: Row
-  item: Item
+  item: Item | undefined
   notice: NoticeWithSeq | undefined
+  ancestorBusy?: boolean
 }
 
-function evaluate(db: Database, req: Request, now: number): { items: Evaluated[]; next: string | null } {
+function evaluate(
+  db: Database,
+  req: Request,
+  now: number,
+  earlyAncestors = false,
+): { items: Evaluated[]; next: string | null } {
   validate(db)
   const where = req.ids
     ? 'c.id in (select value from json_each(?))'
@@ -242,10 +250,23 @@ function evaluate(db: Database, req: Request, now: number): { items: Evaluated[]
       if (!families.has(r.parent)) families.set(r.parent, new Map())
       families.get(r.parent)!.set(r.childID, JSON.parse(r.prior))
     }
+  const blocked = new Set<string>()
+  if (earlyAncestors) {
+    for (const parent of families.keys()) if (ancestorBusy(db, parent)) blocked.add(parent)
+  }
   const notices = new Map(
-    [...families].map(([parent, prior]) => [parent, messages(db, parent, prior, now, req.directory)]),
+    [...families]
+      .filter(([parent]) => !blocked.has(parent))
+      .map(([parent, prior]) => [parent, messages(db, parent, prior, now, req.directory)]),
   )
   const items = list.map((r) => {
+    if (r.related && blocked.has(r.parent))
+      return {
+        row: r,
+        item: undefined,
+        notice: undefined,
+        ancestorBusy: true,
+      }
     const family = notices.get(r.parent)
     const evidence = { ...r, related: !!r.related, busy: !!r.busy || !!family?.pending.has(r.childID) }
     const notice = family?.latest.get(r.childID)
@@ -258,7 +279,10 @@ export function batch(db: Database, req: Request, now = Date.now()): Page {
   return db.transaction(() => {
     const { items, next } = evaluate(db, req, now)
     return {
-      items: items.map(({ row, item }) => ({ ...item, parent: row.parent, fork: row.fork })),
+      items: items.map(({ row, item }) => {
+        if (!item) throw Error('missing preview decision')
+        return { ...item, parent: row.parent, fork: row.fork }
+      }),
       next,
     }
   })()
@@ -292,11 +316,12 @@ export function candidates(
   directory: string,
   after: string | null,
   now = Date.now(),
-): Array<{ childID: string; candidate?: Candidate }> {
+): PageRow[] {
   return db.transaction(() => {
-    const { items } = evaluate(db, { directory, after }, now)
-    return items.map(({ row, item, notice }) => {
-      if (item.decision !== 'candidate' || !notice) return { childID: row.childID }
+    const { items } = evaluate(db, { directory, after }, now, true)
+    return items.map(({ row, item, notice, ancestorBusy }) => {
+      if (ancestorBusy) return { childID: row.childID, ancestorBusy: true }
+      if (item?.decision !== 'candidate' || !notice) return { childID: row.childID }
       return {
         childID: row.childID,
         candidate: {
@@ -311,23 +336,6 @@ export function candidates(
       }
     })
   })()
-}
-
-function validCandidate(c: Candidate) {
-  return (
-    !!c &&
-    typeof c === 'object' &&
-    typeof c.childID === 'string' &&
-    c.childID.length > 0 &&
-    typeof c.parent === 'string' &&
-    c.parent.length > 0 &&
-    typeof c.projectID === 'string' &&
-    c.projectID.length > 0 &&
-    typeof c.stamp === 'string' &&
-    c.stamp.length > 0 &&
-    Number.isSafeInteger(c.noticeSeq) &&
-    c.noticeSeq >= 0
-  )
 }
 
 function globalQuiet(db: Database) {
@@ -401,7 +409,7 @@ export function recheck(
     if (!validCandidate(c)) return 'skip'
     const { items } = evaluate(db, { directory, after: null, ids: [c.childID] }, now)
     const found = items.find((e) => e.row.childID === c.childID)
-    if (!found || found.item.decision !== 'candidate' || !found.notice) return 'skip'
+    if (!found || found.item?.decision !== 'candidate' || !found.notice) return 'skip'
     if (found.row.parent !== c.parent || found.row.projectID !== c.projectID) return 'skip'
     if (
       found.notice.seq !== c.noticeSeq ||

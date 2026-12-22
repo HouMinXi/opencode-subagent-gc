@@ -148,6 +148,60 @@ test('permit is opt-in and rejects every malformed or unsafe source', () => {
   expect(readPermit(work)?.mode).toBe('auto')
 })
 
+test('adaptive pace is a strict opt-in for auto permits only', () => {
+  writePermit(valid())
+  const legacy = readPermit(work)
+  expect(legacy?.mode).toBe('auto')
+  expect(Object.keys(legacy!)).toEqual(['mode', 'stamp'])
+  expect('adaptive' in legacy!).toBeFalse()
+
+  writePermit(valid({ pace: 'adaptive' }))
+  const opted = readPermit(work)
+  expect(opted?.mode).toBe('auto')
+  expect(opted?.adaptive).toBeTrue()
+  expect(Object.keys(opted!)).toEqual(['mode', 'stamp', 'adaptive'])
+  expect(opted?.stamp).not.toBe(legacy!.stamp)
+  expect(readPermit(work)?.stamp).toBe(opted!.stamp)
+
+  const pretty = JSON.stringify(valid({ pace: 'adaptive' }), null, 2)
+  writeRaw(pretty)
+  expect(readPermit(work)?.adaptive).toBeTrue()
+
+  for (const bad of [
+    valid({ mode: 'maintenance', pace: 'adaptive' }),
+    valid({ pace: 'regular' }),
+    valid({ pace: 'ADAPTIVE' }),
+    valid({ pace: true }),
+    valid({ pace: 1 }),
+    valid({ pace: null }),
+    valid({ pace: ['adaptive'] }),
+    valid({ pace: { value: 'adaptive' } }),
+    valid({ other: 'adaptive' }),
+    valid({ pace: 'adaptive', extra: 'x' }),
+    { mode: 'auto', directory: work, pace: 'adaptive' },
+    { mode: 'auto', acceptRisk: risk, pace: 'adaptive' },
+    { mode: 'auto', directory: work, acceptRisk: risk, pace: 'adaptive', adaptive: true },
+  ]) {
+    writePermit(bad)
+    expect(readPermit(work)).toBeUndefined()
+  }
+
+  writeRaw(`{"mode":"auto","directory":"${work}","acceptRisk":"${risk}","pace":"adaptive","pace":"adaptive"}`)
+  expect(readPermit(work)).toBeUndefined()
+  writeRaw(
+    `{"mode":"auto","directory":"${work}","acceptRisk":"${risk}","pace":"adaptive","p\\u0061ce":"adaptive"}`,
+  )
+  expect(readPermit(work)).toBeUndefined()
+  writeRaw(`{"mode":"auto","directory":"${work}","acceptRisk":"${risk}","p\\u0061ce":"adaptive"}`)
+  expect(readPermit(work)).toBeUndefined()
+  writeRaw(`{"mode":"auto","directory":"${work}","acceptRisk":"${risk}","pace":"adapt\\u0069ve"}`)
+  expect(readPermit(work)).toBeUndefined()
+  writeRaw(`{"mode":"auto","directory":"${work}","acceptRisk":"${risk}","pace":{"value":"adaptive"}}`)
+  expect(readPermit(work)).toBeUndefined()
+  writePermit({ pace: 'adaptive', ...valid() })
+  expect(readPermit(work)?.adaptive).toBeTrue()
+})
+
 test('stamp changes when the permit is edited or replaced', () => {
   writePermit(valid())
   const first = readPermit(work)

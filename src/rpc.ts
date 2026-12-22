@@ -26,7 +26,7 @@ export function summarize(items: Item[]) {
   return { byDecision, byReason }
 }
 
-const uint = (n: unknown) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
+const uint = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0
 const text = (s: unknown) => typeof s === 'string' && s.length > 0
 function exact(obj: unknown, keys: readonly string[]): obj is Record<string, unknown> {
   return (
@@ -86,7 +86,7 @@ function schema(valid: (v: unknown) => boolean) {
 const input = schema(
   (v) => exact(v, []) || (exact(v, ['generation', 'offset']) && text(v.generation) && uint(v.offset)),
 )
-function validSummary(v: unknown) {
+function validSummary(v: unknown): v is import('./sweep.ts').Summary {
   const counts = ['examined', 'skipped', 'sent', 'confirmed', 'unknown']
   if (!exact(v, ['state', 'mode', 'reason', 'more', ...counts]) || !counts.every((k) => uint(v[k])))
     return false
@@ -109,6 +109,25 @@ function validSummary(v: unknown) {
     Number(v.sent) === Number(v.confirmed) + Number(v.unknown)
   )
 }
+function validStats(v: unknown) {
+  if (!exact(v, ['batches', 'sent', 'confirmed', 'last'])) return false
+  const { batches, sent, confirmed, last } = v
+  if (!uint(batches) || !uint(sent) || !uint(confirmed) || confirmed > sent) return false
+  if (batches === 0) return last === null && sent === 0
+  const reasons = ['ancestorBusy', 'ineligible', 'ownership', 'changed']
+  const numbers = [...reasons, 'prepared', 'pageMs', 'recheckMs', 'removeMs', 'elapsedMs']
+  if (!exact(last, [...numbers, 'backlog', 'summary']) || !numbers.every((k) => uint(last[k]))) return false
+  const s = last.summary
+  return (
+    typeof last.backlog === 'boolean' &&
+    validSummary(s) &&
+    s.mode !== 'preview' &&
+    ['idle', 'stopped', 'blocked'].includes(s.state) &&
+    reasons.reduce((n, k) => n + Number(last[k]), 0) === s.skipped &&
+    s.sent <= sent &&
+    s.confirmed <= confirmed
+  )
+}
 export const maintenanceInput = (v: unknown) => exact(v, ['confirm']) && v.confirm === 'one-batch'
 export const rpc = {
   id: 'opencode-subagent-gc',
@@ -116,6 +135,7 @@ export const rpc = {
   methods: {
     preview: { input, output: schema(validResult) },
     status: { input: schema((v) => exact(v, [])), output: schema(validSummary) },
+    stats: { input: schema((v) => exact(v, [])), output: schema(validStats) },
     maintenance: {
       input: schema(maintenanceInput),
       output: schema((v) => validSummary(v) || (exact(v, ['state']) && v.state === 'busy')),

@@ -11,7 +11,11 @@ const confirm = { confirm: 'one-batch' }
 const receipt = { mode: 'maintenance', directory, acceptRisk: 'interrupt-and-recursive-delete' }
 
 test('maintenance is a closed request: callers cannot supply a target or forge status', () => {
-  expect(Object.keys(rpc.methods).sort()).toEqual(['maintenance', 'preview', 'status'])
+  expect(Object.keys(rpc.methods).sort()).toEqual(['maintenance', 'preview', 'stats', 'status'])
+  const stats = rpc.methods.stats
+  expect(stats.input['~standard'].validate({})).toEqual({ value: {} })
+  expect(stats.input['~standard'].validate(confirm)).toHaveProperty('issues')
+  expect(stats.output['~standard'].validate({})).toHaveProperty('issues')
   const { maintenance, status } = rpc.methods
   const validate = maintenance.input['~standard'].validate
   expect(validate(confirm)).toEqual({ value: confirm })
@@ -72,17 +76,26 @@ test('guarded execution, concurrent requests, lost result and recovery across re
     })
   let dispose = await start()
   try {
+    const stats = () => handlers.stats({})
+    expect(await stats()).toMatchObject({ batches: 0, confirmed: 0, last: null })
     expect(await handlers.maintenance(confirm)).toMatchObject({ state: 'disabled', sent: 0 })
     expect(reads).toBe(0)
     writeFileSync(permit, JSON.stringify(receipt), { mode: 0o600 })
     foreign = true
     expect(await handlers.maintenance(confirm)).toMatchObject({ skipped: 1, sent: 0 })
     expect(calls).toBe(0)
+    expect(await stats()).toMatchObject({ batches: 1, last: { ownership: 1, prepared: 0 } })
     foreign = false
     const first = handlers.maintenance(confirm)
     expect(await handlers.maintenance(confirm)).toEqual({ state: 'busy' })
     expect(await first).toMatchObject({ state: 'blocked', sent: 1, unknown: 1, confirmed: 0 })
     expect(existsSync(pending)).toBe(true)
+    expect(await stats()).toMatchObject({
+      batches: 2,
+      confirmed: 0,
+      sent: 1,
+      last: { prepared: 1, summary: { state: 'blocked', unknown: 1 } },
+    })
     await dispose()
     dispose = await start()
     expect(await handlers.status({})).toMatchObject({ state: 'blocked', reason: 'pending' })
@@ -99,6 +112,26 @@ test('guarded execution, concurrent requests, lost result and recovery across re
       unknown: 0,
     })
     expect(calls).toBe(2)
+    const done = await stats()
+    expect(done).toMatchObject({
+      batches: 1,
+      sent: 1,
+      confirmed: 1,
+      last: { summary: { confirmed: 1 }, prepared: 1, backlog: false },
+    })
+    const validate = rpc.methods.stats.output['~standard'].validate
+    expect(validate(done)).toHaveProperty('value')
+    expect(
+      validate({ ...done, last: { ...done.last, summary: { ...done.last!.summary, mode: 'preview' } } }),
+    ).toHaveProperty('issues')
+    expect(
+      validate({ ...done, last: { ...done.last, summary: { ...done.last!.summary, state: 'running' } } }),
+    ).toHaveProperty('issues')
+    expect(validate({ ...done, confirmed: 2 })).toHaveProperty('issues')
+    expect(validate({ ...done, last: { ...done.last, childID: 'c' } })).toHaveProperty('issues')
+    expect(validate({ ...done, last: { ...done.last, ineligible: 1 } })).toHaveProperty('issues')
+    if (done.last) done.last.summary.confirmed = 0
+    expect((await stats()).last?.summary.confirmed).toBe(1)
     expect(existsSync(pending)).toBe(false)
     expect(db.query('select id from session_v2').values()).toEqual([['p']])
   } finally {

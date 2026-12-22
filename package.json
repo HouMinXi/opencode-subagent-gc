@@ -1,6 +1,6 @@
 {
   "name": "opencode-subagent-gc",
-  "version": "0.1.0-beta.1",
+  "version": "0.1.0-beta.2",
   "description": "Preview and optionally recycle idle child sessions in OpenCode 2.6.6 on Linux",
   "license": "MIT",
   "keywords": ["opencode", "opencode-plugin", "subagent", "session-cleanup"],
@@ -13,6 +13,7 @@
     "README.md",
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
+    "src/cadence.ts",
     "src/execution.ts",
     "src/identity.ts",
     "src/non-report.ts",

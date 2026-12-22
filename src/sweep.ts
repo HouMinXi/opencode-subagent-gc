@@ -1,4 +1,5 @@
-import type { Candidate } from './reader.ts'
+import type { Candidate, PageRow } from './reader.ts'
+import { validCandidate } from './policy.ts'
 export type { Candidate } from './reader.ts'
 
 export type Mode = 'auto' | 'maintenance'
@@ -15,11 +16,37 @@ export type Summary = {
   more: boolean
 }
 
+export type BatchMetrics = {
+  ancestorBusy: number
+  ineligible: number
+  ownership: number
+  changed: number
+  pageMs: number
+  recheckMs: number
+  removeMs: number
+  prepared: number
+  backlog: boolean
+}
+
+export function emptyMetrics(): BatchMetrics {
+  return {
+    ancestorBusy: 0,
+    ineligible: 0,
+    ownership: 0,
+    changed: 0,
+    pageMs: 0,
+    recheckMs: 0,
+    removeMs: 0,
+    prepared: 0,
+    backlog: false,
+  }
+}
+
 export type Ops = {
   allowed(): boolean
   pending(): boolean
   quiet(): Promise<boolean>
-  page(after: string | null): Promise<Array<{ childID: string; candidate?: Candidate }>>
+  page(after: string | null): Promise<PageRow[]>
   belongs(c: Candidate): Promise<boolean>
   reserve(c: Candidate): { verify(): void; clear(): void }
   recheck(c: Candidate): Promise<'ok' | 'skip' | 'occupied'>
@@ -31,6 +58,7 @@ export type Controls = {
   now?: () => number
   callTimeoutMs?: number
   deadlineMs?: number
+  metrics?: BatchMetrics
 }
 
 class TimeoutError extends Error {}
@@ -55,6 +83,30 @@ async function bounded<T>(fn: () => Promise<T> | T, ms: number): Promise<T> {
   }
 }
 
+async function timed<T>(
+  now: () => number,
+  metrics: BatchMetrics,
+  key: 'pageMs' | 'recheckMs' | 'removeMs',
+  fn: () => Promise<T>,
+): Promise<T> {
+  const started = now()
+  try {
+    return await fn()
+  } finally {
+    metrics[key] += Math.round(now() - started)
+  }
+}
+
+function hasCandidate(row: PageRow): boolean {
+  return (
+    !!row &&
+    !row.ancestorBusy &&
+    !!row.candidate &&
+    validCandidate(row.candidate) &&
+    row.candidate.childID === row.childID
+  )
+}
+
 function permitted(ops: Ops) {
   try {
     return ops.allowed()
@@ -73,6 +125,7 @@ export async function sweep(
   const now = controls.now ?? (() => performance.now())
   const callTimeout = controls.callTimeoutMs ?? defaultCallTimeout
   const deadlineMs = controls.deadlineMs ?? defaultDeadline
+  const metrics = controls.metrics ?? emptyMetrics()
   const cap = caps[mode]
   const startedAt = now()
   let cursor = after
@@ -157,9 +210,9 @@ export async function sweep(
   while (true) {
     if (!permitted(ops)) return stop('cancelled')
     if (expired()) return stop('deadline')
-    let rows: Array<{ childID: string; candidate?: Candidate }>
+    let rows: PageRow[]
     try {
-      rows = await bounded(() => ops.page(cursor), callTimeout)
+      rows = await timed(now, metrics, 'pageMs', () => bounded(() => ops.page(cursor), callTimeout))
     } catch (err) {
       return stop(err instanceof TimeoutError ? 'deadline' : 'check')
     }
@@ -168,7 +221,8 @@ export async function sweep(
     if (expired()) return stop('deadline')
     if (rows.length === 0) return idle(false, null)
 
-    for (const row of rows) {
+    for (let index = 0; index < rows.length; index++) {
+      const row = rows[index]
       if (scanned >= scanLimit) return idle(true, cursor)
       if (!row || typeof row.childID !== 'string' || !row.childID) return stop('check')
       if (previousID === null) previousID = cursor
@@ -177,13 +231,15 @@ export async function sweep(
       scanned++
 
       if (!row.candidate) {
+        if (row.ancestorBusy === true) metrics.ancestorBusy++
+        else metrics.ineligible++
         addSkipped()
         cursor = row.childID
         if (scanned >= scanLimit) return idle(true, cursor)
         continue
       }
       const c = row.candidate
-      if (c.childID !== row.childID) return stop('check')
+      if (!hasCandidate(row)) return stop('check')
 
       if (!permitted(ops)) return stop('cancelled')
       if (expired()) return stop('deadline')
@@ -194,6 +250,7 @@ export async function sweep(
         return stop(err instanceof TimeoutError ? 'deadline' : 'check')
       }
       if (!belongs) {
+        metrics.ownership++
         addSkipped()
         cursor = row.childID
         if (scanned >= scanLimit) return idle(true, cursor)
@@ -208,6 +265,7 @@ export async function sweep(
       } catch {
         return blocked(true)
       }
+      metrics.prepared++
       try {
         reserve.verify()
       } catch {
@@ -224,13 +282,14 @@ export async function sweep(
       }
       let recheck: 'ok' | 'skip' | 'occupied'
       try {
-        recheck = await bounded(() => ops.recheck(c), callTimeout)
+        recheck = await timed(now, metrics, 'recheckMs', () => bounded(() => ops.recheck(c), callTimeout))
       } catch (err) {
         if (!clear(reserve)) return blocked(true)
         return stop(err instanceof TimeoutError ? 'deadline' : 'check')
       }
       if (recheck === 'skip') {
         if (!clear(reserve)) return blocked(true)
+        metrics.changed++
         addSkipped()
         cursor = row.childID
         if (scanned >= scanLimit) return idle(true, cursor)
@@ -260,7 +319,7 @@ export async function sweep(
       }
       addSent()
       try {
-        await bounded(() => ops.remove(c), callTimeout)
+        await timed(now, metrics, 'removeMs', () => bounded(() => ops.remove(c), callTimeout))
       } catch {
         return blocked(true)
       }
@@ -275,7 +334,10 @@ export async function sweep(
       cursor = row.childID
       if (!clear(reserve)) return blocked(true)
       if (!permitted(ops)) return stop('cancelled')
-      if (summary.sent >= cap) return idle(true, cursor)
+      if (summary.sent >= cap) {
+        if (mode === 'auto' && rows.slice(index + 1).some(hasCandidate)) metrics.backlog = true
+        return idle(true, cursor)
+      }
       if (scanned >= scanLimit) return idle(true, cursor)
     }
   }

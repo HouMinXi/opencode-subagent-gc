@@ -20,7 +20,7 @@ const PENDING = 'opencode-subagent-gc.pending'
 const RISK = 'interrupt-and-recursive-delete'
 const MAX_PERMIT = 4096
 
-export type Permit = { mode: 'auto' | 'maintenance'; stamp: string }
+export type Permit = { mode: 'auto' | 'maintenance'; stamp: string; adaptive?: true }
 export type Reservation = { verify(): void; clear(): void }
 export type ReserveInput = { childID: string; parent: string; noticeSeq: number; preparedAt: number }
 
@@ -130,26 +130,32 @@ export function readPermit(directory: string): Permit | undefined {
       const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
       const value = JSON.parse(text)
       if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
-      // All three values must be strings. Count the keys before JSON.parse's
+      // All values must be strings. Count the keys before JSON.parse's
       // last-key-wins behavior can hide duplicates, including escaped names.
       const tokens = text.match(/"(?:[^"\\]|\\.)*"/g)
-      if (tokens?.length !== 6) return undefined
       const keys = Object.keys(value)
-      if (
-        keys.length !== 3 ||
-        !keys.includes('mode') ||
-        !keys.includes('directory') ||
-        !keys.includes('acceptRisk')
-      )
-        return undefined
+      const baseKeys = ['mode', 'directory', 'acceptRisk']
+      if (!baseKeys.every((key) => keys.includes(key)) || tokens?.length !== keys.length * 2) return undefined
+      const adaptive = keys.includes('pace')
+      if (keys.length !== (adaptive ? 4 : 3)) return undefined
       if (value.mode !== 'auto' && value.mode !== 'maintenance') return undefined
       if (value.directory !== directory || value.acceptRisk !== RISK) return undefined
+      if (adaptive) {
+        const index = keys.indexOf('pace') * 2
+        if (
+          value.mode !== 'auto' ||
+          value.pace !== 'adaptive' ||
+          tokens[index] !== '"pace"' ||
+          tokens[index + 1] !== '"adaptive"'
+        )
+          return undefined
+      }
       const stamp = createHash('sha256')
         .update(bytes)
         .update('\0')
         .update(`${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}`)
         .digest('hex')
-      return { mode: value.mode, stamp }
+      return adaptive ? { mode: value.mode, stamp, adaptive: true } : { mode: value.mode, stamp }
     } finally {
       closeSync(fd)
     }
