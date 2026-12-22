@@ -26,6 +26,17 @@ DECISIONS = ["hold", "wait", "candidate"]
 REASONS = ["relation", "busy", "terminal", "notice", "invalid", "success", "failure", "cancelled"]
 OK_KEYS = {"status", "generation", "startedAt", "finishedAt", "total", "counts", "items", "nextOffset"}
 ITEM_KEYS = {"childID", "decision", "reason", "observedAt", "dueAt"}
+SUMMARY_KEYS = {
+    "mode",
+    "state",
+    "reason",
+    "examined",
+    "skipped",
+    "sent",
+    "confirmed",
+    "unknown",
+    "more",
+}
 
 
 def fail(msg):
@@ -267,11 +278,74 @@ class Lab:
     def rpc_raw(self, port, payload):
         return self.api(port, f"rpc/{RPC_ID}/{RPC_METHOD}", payload)
 
+    def rpc_method_raw(self, port, method, payload):
+        return self.api(port, f"rpc/{RPC_ID}/{method}", payload)
+
+    def rpc_method(self, port, method, input_value):
+        status, body = self.rpc_method_raw(port, method, {"input": input_value})
+        check(status == 200, f"RPC {method} HTTP {status}: {body}")
+        check(isinstance(body, dict) and "output" in body, f"missing output for {method}: {body}")
+        return body["output"]
+
     def rpc(self, port, input_value):
         status, body = self.rpc_raw(port, {"input": input_value})
         check(status == 200, f"RPC HTTP {status}: {body}")
         check(isinstance(body, dict) and "output" in body, f"missing output: {body}")
         return body["output"]
+
+    def permit_path(self):
+        return self.home / ".config/opencode-subagent-gc.json"
+
+    def pending_path(self):
+        return self.home / ".config/opencode-subagent-gc.pending"
+
+    def write_permit(self, mode, directory):
+        path = self.permit_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.home / ".config", 0o700)
+        path.write_text(
+            json.dumps(
+                {"mode": mode, "directory": directory, "acceptRisk": "interrupt-and-recursive-delete"}
+            )
+        )
+        os.chmod(path, 0o600)
+        check(path.is_file() and not path.is_symlink(), "permit is not a regular file")
+
+    def clear_state_files(self):
+        for path in (self.permit_path(), self.pending_path()):
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
+
+    def status(self, port):
+        return self.rpc_method(port, "status", {})
+
+    def maintenance(self, port, input_value):
+        return self.rpc_method(port, "maintenance", input_value)
+
+    def failed_child(self, port, name, parent):
+        child = self.create(port, name, parent)
+        self.prompt(port, child, "TASK_FAIL")
+        self.wait(
+            lambda: self.reports(child) and self.done(port, child) and self.done(port, parent),
+            25,
+            f"failed child {name}",
+        )
+        return child
+
+    def success_child(self, port, name, parent):
+        child = self.create(port, name, parent)
+        self.prompt(port, child, "TASK_OK")
+        self.wait(
+            lambda: (
+                self.reports(child)
+                and self.parent_notices(parent, child)
+                and self.done(port, child)
+                and self.done(port, parent)
+            ),
+            25,
+            f"success child {name}",
+        )
+        return child
 
     def validate_ok(self, out, offset=0):
         check(out.get("status") == "ok", f"expected ok, got {out}")
@@ -409,6 +483,53 @@ class Lab:
         return rows
 
 
+def validate_summary(
+    out,
+    *,
+    mode=None,
+    state=None,
+    reason=None,
+    examined=None,
+    skipped=None,
+    sent=None,
+    confirmed=None,
+    unknown=None,
+    more=None,
+):
+    check(isinstance(out, dict), f"summary not an object: {out}")
+    if out.get("state") == "busy":
+        check(state == "busy", "unexpected concurrent execution")
+        check(set(out) == {"state"}, f"busy summary keys: {out}")
+        return out
+    check(set(out) == SUMMARY_KEYS, f"summary keys mismatch: {set(out) ^ SUMMARY_KEYS}")
+    check(out["mode"] in ("auto", "maintenance", "preview"), f"bad mode: {out}")
+    check(out["state"] in ("disabled", "idle", "running", "stopped", "blocked"), f"bad state: {out}")
+    check(
+        out["reason"] in ("permission", "none", "cancelled", "occupied", "deadline", "check", "pending"),
+        f"bad reason: {out}",
+    )
+    for key in ("examined", "skipped", "sent", "confirmed", "unknown"):
+        value = out[key]
+        check(isinstance(value, int) and not isinstance(value, bool) and value >= 0, f"bad {key}: {out}")
+    check(out["examined"] == out["skipped"] + out["sent"], f"examined != skipped + sent: {out}")
+    check(out["unknown"] == out["sent"] - out["confirmed"], f"unknown != sent - confirmed: {out}")
+    check(isinstance(out["more"], bool), f"bad more: {out}")
+    for key, expected in (
+        ("mode", mode),
+        ("state", state),
+        ("reason", reason),
+        ("examined", examined),
+        ("skipped", skipped),
+        ("sent", sent),
+        ("confirmed", confirmed),
+        ("unknown", unknown),
+        ("more", more),
+    ):
+        if expected is not None:
+            check(out[key] == expected, f"{key} expected {expected}: {out}")
+    return out
+
+
 def repeated_failure(lab, port, discard):
     parent = lab.create(port, "Delayed reports")
     lab.prompt(port, parent, "TASK_OK")
@@ -462,6 +583,331 @@ def repeated_failure(lab, port, discard):
     check((item["decision"], item["reason"]) == pair, "ambiguous delivery misclassified")
 
 
+def recycle_checks(lab):
+    print("\n== recycle RPC, maintenance and safe defaults ==", flush=True)
+    directory = "/lab/work-recycle"
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    lab.clear_state_files()
+    server = lab.start_server(24141, directory)
+    try:
+        lab.wait_server(24141, server)
+        lab.wait_plugin(24141, True)
+
+        status = validate_summary(
+            lab.status(24141),
+            mode="preview",
+            state="idle",
+            reason="none",
+            examined=0,
+            skipped=0,
+            sent=0,
+            confirmed=0,
+            unknown=0,
+            more=False,
+        )
+        print(f"no-permit status OK: {status}", flush=True)
+
+        parent = lab.create(24141, "RecycleParent")
+        lab.prompt(24141, parent, "TASK_OK")
+        lab.wait_done(24141, parent)
+        failed = lab.failed_child(24141, "RecycleFailed", parent)
+        sibling = lab.success_child(24141, "RecycleSibling", parent)
+        preview = lab.scan(24141)
+        item = lab.item(preview, failed)
+        check(
+            item and item["decision"] == "candidate" and item["reason"] == "failure",
+            f"failed child not candidate: {item}",
+        )
+        sib_item = lab.item(preview, sibling)
+        check(
+            sib_item and sib_item["decision"] == "wait" and sib_item["reason"] == "success",
+            f"sibling not wait/success: {sib_item}",
+        )
+
+        for bad in (
+            {"confirm": "one-batch", "childID": failed},
+            {"confirm": "one-batch", "extra": 1},
+            {"confirm": "two-batches"},
+            {},
+        ):
+            status_code, body = lab.rpc_method_raw(24141, "maintenance", {"input": bad})
+            check(
+                status_code == 400 and "rpc.invalid_input" in json.dumps(body),
+                f"invalid maintenance accepted: {bad} -> {status_code} {body}",
+            )
+        status_code, body = lab.rpc_method_raw(24141, "status", {"input": {"childID": failed}})
+        check(
+            status_code == 400 and "rpc.invalid_input" in json.dumps(body),
+            f"invalid status accepted: {status_code} {body}",
+        )
+        check(lab.state(failed) is not None, "invalid input deleted target")
+        print("invalid maintenance/status input rejected OK", flush=True)
+
+        veto = validate_summary(
+            lab.maintenance(24141, {"confirm": "one-batch"}),
+            mode="preview",
+            state="disabled",
+            reason="permission",
+            examined=0,
+            skipped=0,
+            sent=0,
+            confirmed=0,
+            unknown=0,
+            more=False,
+        )
+        check(lab.state(failed) is not None, "no-permit maintenance deleted target")
+        validate_summary(
+            lab.status(24141),
+            mode="preview",
+            state="idle",
+            reason="none",
+            examined=0,
+            skipped=0,
+            sent=0,
+            confirmed=0,
+            unknown=0,
+            more=False,
+        )
+        print(f"no-permit veto OK: {veto}", flush=True)
+
+        lab.write_permit("maintenance", directory)
+        validate_summary(
+            lab.status(24141),
+            mode="maintenance",
+            state="idle",
+            reason="none",
+            examined=0,
+            skipped=0,
+            sent=0,
+            confirmed=0,
+            unknown=0,
+            more=False,
+        )
+        summary = validate_summary(
+            lab.maintenance(24141, {"confirm": "one-batch"}),
+            mode="maintenance",
+            state="idle",
+            reason="none",
+            examined=2,
+            skipped=1,
+            sent=1,
+            confirmed=1,
+            unknown=0,
+            more=False,
+        )
+        check(lab.state(failed) is None, "failed candidate was not removed")
+        check(
+            lab.state(parent) is not None and lab.state(sibling) is not None,
+            "parent or sibling was removed",
+        )
+        check(lab.parent_notices(parent, failed), "parent receipt for removed child was lost")
+        check(not lab.pending_path().exists(), "confirmed removal left pending witness")
+        validate_summary(
+            lab.status(24141),
+            mode="maintenance",
+            state="idle",
+            reason="none",
+            examined=2,
+            skipped=1,
+            sent=1,
+            confirmed=1,
+            unknown=0,
+            more=False,
+        )
+        after = lab.scan(24141)
+        check(lab.item(after, failed) is None, "removed child still in preview")
+        check(
+            lab.item(after, sibling) and lab.item(after, sibling)["decision"] == "wait",
+            "sibling disappeared from preview",
+        )
+        print(f"maintenance positive removal OK: {summary}", flush=True)
+
+        parent_occ = lab.create(24141, "RecycleOccParent")
+        lab.prompt(24141, parent_occ, "TASK_OK")
+        lab.wait_done(24141, parent_occ)
+        anchor = lab.sql("select id from session_message where session_id=? and type='user'", (parent_occ,))[
+            0
+        ][0]
+        status_code, _ = lab.api(
+            24141, f"session/{parent_occ}/revert/stage", {"messageID": anchor, "files": False}
+        )
+        check(status_code == 200, "could not pause delivery for occupied check")
+        child_occ = lab.create(24141, "RecycleOccChild", parent_occ)
+        lab.prompt(24141, child_occ, "TASK_FAIL")
+        lab.wait(
+            lambda: lab.sql(
+                "select id from session_inbox where session_id=? and type='synthetic' "
+                "and json_extract(payload,'$.metadata.childID')=?",
+                (parent_occ, child_occ),
+            )
+            and lab.done(24141, child_occ),
+            15,
+            "pending inbox for occupied check",
+        )
+        parent2 = lab.create(24141, "RecycleParent2")
+        lab.prompt(24141, parent2, "TASK_OK")
+        lab.wait_done(24141, parent2)
+        failed2 = lab.failed_child(24141, "RecycleFailed2", parent2)
+        preview2 = lab.scan(24141)
+        item2 = lab.item(preview2, failed2)
+        check(
+            item2 and item2["decision"] == "candidate" and item2["reason"] == "failure",
+            f"second failed child not candidate: {item2}",
+        )
+        active = lab.api(24141, "session/active")[1].get("data", [])
+        check(
+            parent_occ not in active and child_occ not in active,
+            f"occupied family still active: {active}",
+        )
+        occupied = validate_summary(
+            lab.maintenance(24141, {"confirm": "one-batch"}),
+            mode="maintenance",
+            state="stopped",
+            reason="occupied",
+            examined=0,
+            skipped=0,
+            sent=0,
+            confirmed=0,
+            unknown=0,
+            more=True,
+        )
+        check(lab.state(failed2) is not None, "occupied maintenance deleted candidate")
+        validate_summary(
+            lab.status(24141),
+            mode="maintenance",
+            state="stopped",
+            reason="occupied",
+            examined=0,
+            skipped=0,
+            sent=0,
+            confirmed=0,
+            unknown=0,
+            more=True,
+        )
+        print(f"global occupied precondition OK: {occupied}", flush=True)
+
+        status_code, _ = lab.api(24141, f"session/{parent_occ}/revert", method="DELETE")
+        check(status_code in (200, 204), "revert did not clear occupied check")
+        lab.wait(
+            lambda: lab.reports(child_occ) and lab.done(24141, parent_occ),
+            15,
+            "occupied check delivery",
+        )
+
+        lab.write_permit("auto", directory)
+        auto_veto = validate_summary(
+            lab.maintenance(24141, {"confirm": "one-batch"}),
+            mode="auto",
+            state="disabled",
+            reason="permission",
+            examined=0,
+            skipped=0,
+            sent=0,
+            confirmed=0,
+            unknown=0,
+            more=False,
+        )
+        check(lab.state(failed2) is not None, "auto permit accepted maintenance request")
+        check(lab.status(24141)["mode"] == "auto", "status did not report auto mode")
+        time.sleep(1.5)
+        check(lab.state(failed2) is not None, "auto deleted before five-minute wait")
+        print(f"auto rejects maintenance OK: {auto_veto}", flush=True)
+
+        lab.write_permit("maintenance", directory)
+        summary2 = validate_summary(
+            lab.maintenance(24141, {"confirm": "one-batch"}),
+            mode="maintenance",
+            state="idle",
+            reason="none",
+            examined=3,
+            skipped=1,
+            sent=2,
+            confirmed=2,
+            unknown=0,
+            more=False,
+        )
+        check(lab.state(child_occ) is None and lab.state(failed2) is None, "maintenance missed candidates")
+        check(
+            lab.state(parent_occ) is not None
+            and lab.state(parent2) is not None
+            and lab.state(sibling) is not None,
+            "maintenance removed parent or sibling",
+        )
+        check(lab.parent_notices(parent_occ, child_occ), "occupied parent receipt was lost")
+        print(f"maintenance after auto switch OK: {summary2}", flush=True)
+    finally:
+        lab.stop_server(server)
+        lab.clear_state_files()
+
+
+def auto_checks(lab):
+    print("\n== auto five-minute integration ==", flush=True)
+    directory = "/lab/work-auto"
+    Path(directory).mkdir(parents=True, exist_ok=True)
+    os.chmod(directory, 0o700)
+    lab.clear_state_files()
+    lab.write_permit("auto", directory)
+    started = time.monotonic()
+    server = lab.start_server(24151, directory)
+    try:
+        lab.wait_server(24151, server)
+        lab.wait_plugin(24151, True)
+        parent = lab.create(24151, "AutoParent")
+        lab.prompt(24151, parent, "TASK_OK")
+        lab.wait_done(24151, parent)
+        failed = lab.failed_child(24151, "AutoFailed", parent)
+        sibling = lab.success_child(24151, "AutoSibling", parent)
+        preview = lab.scan(24151)
+        item = lab.item(preview, failed)
+        check(
+            item and item["decision"] == "candidate" and item["reason"] == "failure",
+            f"auto candidate missing: {item}",
+        )
+        veto = validate_summary(
+            lab.maintenance(24151, {"confirm": "one-batch"}),
+            mode="auto",
+            state="disabled",
+            reason="permission",
+            examined=0,
+            skipped=0,
+            sent=0,
+            confirmed=0,
+            unknown=0,
+            more=False,
+        )
+        check(lab.state(failed) is not None, "auto mode accepted maintenance request")
+        lab.wait(lambda: lab.state(failed) is None, 360, "auto five-minute removal")
+        elapsed = time.monotonic() - started
+        check(elapsed >= 300, f"auto removed too early: {elapsed:.1f}s")
+        check(
+            lab.state(parent) is not None and lab.state(sibling) is not None,
+            "auto removed parent or sibling",
+        )
+        check(lab.parent_notices(parent, failed), "auto lost parent receipt")
+
+        def auto_status():
+            out = lab.status(24151)
+            return out if out.get("state") == "idle" and out.get("sent") == 1 else None
+
+        final = validate_summary(
+            lab.wait(auto_status, 10, "auto status idle"),
+            mode="auto",
+            state="idle",
+            reason="none",
+            examined=2,
+            skipped=1,
+            sent=1,
+            confirmed=1,
+            unknown=0,
+            more=False,
+        )
+        print(f"auto removal OK after {elapsed:.1f}s: {final} veto={veto}", flush=True)
+    finally:
+        lab.stop_server(server)
+        lab.clear_state_files()
+
+
 def main():
     check_isolation()
     lab = Lab()
@@ -475,6 +921,9 @@ def main():
     fake = http.server.ThreadingHTTPServer(("127.0.0.1", 24110), FakeModel)
     threading.Thread(target=fake.serve_forever, daemon=True).start()
     try:
+        recycle_checks(lab)
+        if Path("/lab/auto-test").exists() or "--auto" in sys.argv:
+            auto_checks(lab)
         server = lab.start_server(24111, "/lab/work")
         lab.wait_server(24111, server)
         lab.wait_plugin(24111, True)

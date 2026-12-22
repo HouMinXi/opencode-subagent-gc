@@ -1,7 +1,31 @@
 {
   "name": "opencode-subagent-gc",
-  "private": true,
-  "version": "0.1.0",
+  "version": "0.1.0-beta.1",
+  "description": "Preview and optionally recycle idle child sessions in OpenCode 2.6.6 on Linux",
+  "license": "MIT",
+  "keywords": ["opencode", "opencode-plugin", "subagent", "session-cleanup"],
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org/",
+    "access": "public",
+    "tag": "beta"
+  },
+  "files": [
+    "README.md",
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "src/execution.ts",
+    "src/identity.ts",
+    "src/non-report.ts",
+    "src/permit.ts",
+    "src/policy.ts",
+    "src/reader.ts",
+    "src/recycle-worker.ts",
+    "src/rpc.ts",
+    "src/runtime.ts",
+    "src/server.ts",
+    "src/sweep.ts",
+    "src/worker.ts"
+  ],
   "type": "module",
   "exports": {
     ".": "./src/server.ts",

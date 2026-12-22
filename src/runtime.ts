@@ -45,10 +45,17 @@ type Scan = {
   full: boolean
   after: string | null
   records: Map<string, RecordItem>
+  children: Map<string, Set<string>>
+  remaining: number
+  flushBy: number
+  followupAt?: number
+  recheckUnseen?: boolean
   generation?: string
 }
 type Flight = { scope: Scope; scan: Scan; request: Request; timer: Timer }
 const offline = { status: 'unavailable', reason: 'offline' } as const
+const scanBudget = 10_000
+const maxCoalesce = 2_000
 
 // One flight at a time. A scope rejoins at the tail after every batch.
 export class Pool {
@@ -166,11 +173,16 @@ export class Pool {
 
 export class Scope {
   estimate = new Map<string, RecordItem>()
+  private children = new Map<string, Set<string>>()
+  private families = new Set<string>()
+  private newParents = new Set<string>()
   scan?: Scan
   private dirty = new Set<string>()
   private snapshot?: Extract<Result, { status: 'ok' }>
   private deadline?: Timer
+  private flush?: Timer
   private wake?: Timer
+  private deleted?: Timer
   private closed = false
   private available = false
   constructor(
@@ -181,10 +193,17 @@ export class Scope {
   }
 
   invalidate() {
+    clearTimeout(this.deleted)
+    this.deleted = undefined
     clearTimeout(this.deadline)
+    clearTimeout(this.flush)
+    this.flush = undefined
     clearTimeout(this.wake)
     this.available = false
     this.dirty.clear()
+    this.families.clear()
+    this.newParents.clear()
+    this.children.clear()
     this.scan = undefined
     this.snapshot = undefined
     this.estimate.clear()
@@ -197,91 +216,185 @@ export class Scope {
 
   refresh(user = false) {
     if (this.closed || !this.pool.check()) return
+    clearTimeout(this.deleted)
+    this.deleted = undefined
     this.available = true
     if (user) this.snapshot = undefined
     if (this.scan) {
       this.scan.full = true
       this.scan.after = null
       this.scan.records = new Map()
+      this.scan.children = new Map()
+      this.scan.remaining = 0
+      this.scan.followupAt = undefined
       this.scan.startedAt = Date.now()
       if (user) this.scan.generation = crypto.randomUUID()
       this.restart = true
+      if (this.flush) {
+        clearTimeout(this.flush)
+        this.flush = undefined
+        this.pool.enqueue(this)
+      }
     } else this.begin(true, user)
   }
 
   // A refresh can supersede the batch currently running without resetting its budget.
   private restart = false
-  private begin(full: boolean, user = false) {
+  private begin(full: boolean, user = false, queuedAt = performance.now()) {
     clearTimeout(this.wake)
     const scan: Scan = {
       startedAt: Date.now(),
-      deadline: performance.now() + 10_000,
+      deadline: queuedAt + scanBudget,
       full,
       after: null,
-      records: full ? new Map() : new Map(this.estimate),
+      // Only full reads publish pages. Incremental work updates private estimates in place.
+      records: full ? new Map() : this.estimate,
+      children: full ? new Map() : this.children,
+      remaining: 0,
+      flushBy: queuedAt + maxCoalesce,
       generation: user ? crypto.randomUUID() : undefined,
     }
     this.scan = scan
-    this.deadline = setTimeout(() => this.pool.expire(this, scan), 10_000)
-    this.pool.enqueue(this)
+    this.deadline = setTimeout(
+      () => this.pool.expire(this, scan),
+      Math.ceil(scan.deadline - performance.now()),
+    )
+    if (full) this.pool.enqueue(this)
+    else this.schedule(scan)
+  }
+
+  private schedule(scan: Scan) {
+    // Allow a burst of reports to settle, but never let a busy parent postpone reads indefinitely.
+    clearTimeout(this.flush)
+    const remaining = scan.flushBy - performance.now()
+    const timer = setTimeout(
+      () => {
+        if (this.scan !== scan || this.flush !== timer) return
+        this.flush = undefined
+        this.pool.enqueue(this)
+      },
+      Math.max(0, Math.min(this.families.size ? 500 : 20, remaining)),
+    )
+    this.flush = timer
   }
   request(scan: Scan): Request {
     this.restart = false
+    scan.recheckUnseen = false
     const request: Request = { directory: this.directory, after: scan.after }
     if (!scan.full) {
-      request.ids = [...this.dirty].slice(0, 100)
-      for (const id of request.ids) this.dirty.delete(id)
+      if (!scan.remaining) {
+        this.families.clear()
+        this.newParents.clear()
+        scan.remaining = this.dirty.size
+      }
+      // Select FIFO first. A late-sorting parent must not starve behind its requeued children.
+      request.ids = []
+      for (const id of this.dirty) {
+        request.ids.push(id)
+        this.dirty.delete(id)
+        if (request.ids.length === 100 || request.ids.length === scan.remaining) break
+      }
+      scan.remaining -= request.ids.length
+      request.ids.sort()
     }
     return request
   }
 
   event(e: Change) {
     if (!this.available || !events.includes(e.type)) return
-    const id = e.data.sessionID
-    const structural = ['session.created', 'session.deleted', 'session.moved', 'session.forked'].includes(
-      e.type,
-    )
-    if (!id || structural) {
-      if (
-        id &&
-        e.type === 'session.created' &&
-        e.location &&
-        e.location.directory !== this.directory &&
-        !this.estimate.has(e.data.parentID ?? '') &&
-        !this.scan
-      )
+    const { sessionID: id, parentID } = e.data
+    const created = e.type === 'session.created'
+    const structural = ['session.deleted', 'session.moved', 'session.forked'].includes(e.type)
+    const records = this.scan?.records ?? this.estimate
+    const known = (key: string) => this.estimate.has(key) || records.has(key)
+    const foreign = e.location && e.location.directory !== this.directory
+    if (id && !structural && foreign && !known(id)) {
+      if (!created || !parentID) return
+      // An unseen local parent can only have been missed in the current read.
+      // Bound the fallback to that page, not the number of foreign events.
+      if (!known(parentID)) {
+        if (this.scan && !this.flush) this.scan.recheckUnseen = true
         return
+      }
+    }
+    const family = id && (this.children.has(id) || this.scan?.children.has(id))
+    if (e.type === 'session.deleted' && !this.scan?.generation) {
+      // Concurrent deletion events may also release reverse fork links. One
+      // background scan covers the burst. Never serve it as a fresh user scan.
+      this.deleted ??= setTimeout(() => this.refresh(), 100)
+      return
+    }
+    if (!id || structural || (created && (!parentID || family))) {
       // Membership and reverse fork links can change in another directory.
       if (id) this.dirty.add(id)
       if (this.dirty.size > 1000) return this.invalidate()
       this.refresh()
       return
     }
-    if (e.location && e.location.directory !== this.directory && !this.estimate.has(id)) return
-    this.dirty.add(id)
-    for (const records of [this.estimate, this.scan?.records]) {
-      if (!records) continue
-      const row = records.get(id)
-      if (row?.parent) this.dirty.add(row.parent)
-      if (row?.fork) this.dirty.add(row.fork)
-      for (const child of records.values()) if (child.parent === id) this.dirty.add(child.childID)
+    // A root is not a preview row. Do not count it as a 1,001st child.
+    if (created && parentID && !foreign) this.newParents.add(parentID)
+    if (known(id) || (!foreign && (created || (!family && !this.newParents.has(id)) || this.scan?.full)))
+      this.dirty.add(id)
+    const markParent = (parent: string) => {
+      if (known(parent) || this.scan?.full) this.dirty.add(parent)
     }
-    if (this.dirty.size > 1000) return this.invalidate()
+    if (created && parentID) markParent(parentID)
+    for (const row of [this.estimate.get(id), records.get(id)]) {
+      if (row?.parent) markParent(row.parent)
+      if (row?.fork) this.dirty.add(row.fork)
+    }
+    if (family && !this.families.has(id)) {
+      this.families.add(id)
+      for (const index of [this.children, this.scan?.children]) {
+        for (const child of index?.get(id) ?? []) {
+          this.dirty.add(child)
+          if (this.dirty.size > 1000) return this.invalidate()
+        }
+      }
+    }
+    if (this.dirty.size > 1000 || this.newParents.size > 1000) return this.invalidate()
     if (!this.scan) this.begin(false)
+    else if (this.flush && family && performance.now() < this.scan.flushBy) this.schedule(this.scan)
+    else if (!this.flush && this.scan.records === this.estimate) this.scan.followupAt ??= performance.now()
   }
 
   accept({ scan, request }: Flight, page: Page) {
     if (this.scan !== scan) return
     if (this.restart) return this.pool.enqueue(this)
-    for (const id of request.ids ?? []) scan.records.delete(id)
+    if (scan.recheckUnseen) {
+      for (const item of page.items) {
+        if (!this.estimate.has(item.childID) && !scan.records.has(item.childID)) this.dirty.add(item.childID)
+      }
+    }
+    for (const id of request.ids ?? []) {
+      const previous = scan.records.get(id)
+      if (!previous) continue
+      scan.records.delete(id)
+      const siblings = scan.children.get(previous.parent)!
+      siblings.delete(id)
+      if (!siblings.size) scan.children.delete(previous.parent)
+    }
     for (const item of page.items) {
       scan.records.set(item.childID, item)
-      if (this.dirty.has(item.parent)) this.dirty.add(item.childID)
+      let siblings = scan.children.get(item.parent)
+      if (!siblings) scan.children.set(item.parent, (siblings = new Set()))
+      siblings.add(item.childID)
+      // The new parent may itself have been in flight, not indexed at event time.
+      if (this.newParents.has(item.childID)) this.dirty.add(item.childID)
+      if (this.families.has(item.parent) || this.dirty.has(item.parent)) this.dirty.add(item.childID)
     }
     if (this.dirty.size > 1000) return this.invalidate()
     scan.after = page.next
     scan.full = page.next !== null
-    if (scan.full || this.dirty.size) return this.pool.enqueue(this)
+    if (scan.full || scan.remaining) return this.pool.enqueue(this)
+    if (this.dirty.size) {
+      // Only events arriving during a background read can start a new wave.
+      // Manual scans and their rechecks always retain their original deadline.
+      if (scan.followupAt === undefined) return this.pool.enqueue(this)
+      if (performance.now() >= scan.deadline) return this.invalidate()
+      clearTimeout(this.deadline)
+      return this.begin(false, false, scan.followupAt)
+    }
     const records = scan.records
     if (scan.generation) {
       const items = [...records.values()]
@@ -306,6 +419,7 @@ export class Scope {
     }
     if (performance.now() >= scan.deadline) return this.invalidate()
     this.estimate = records
+    this.children = scan.children
     this.scan = undefined
     clearTimeout(this.deadline)
     this.arm()

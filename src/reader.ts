@@ -1,6 +1,8 @@
 import { Database } from 'bun:sqlite'
-import { decide, matchesNotice, type Evidence, type Item, type Notice } from './policy.ts'
+import { createHash } from 'node:crypto'
+import { decide, headerState, matchesNotice, type Evidence, type Item, type Notice } from './policy.ts'
 import { capture, path, verify } from './identity.ts'
+import { isKnownNonReport } from './non-report.ts'
 
 const tables: Record<string, [string, string]> = {
   session_v2: [
@@ -65,10 +67,22 @@ export function openReader() {
 export type Request = { directory: string; after: string | null; ids?: string[] }
 export type RecordItem = Item & { parent: string; fork: string | null }
 export type Page = { items: RecordItem[]; next: string | null }
+export type Candidate = {
+  childID: string
+  parent: string
+  projectID: string
+  noticeSeq: number
+  noticeAt: number
+  noticeState: string
+  stamp: string
+}
 type Row = Omit<Evidence, 'related' | 'busy'> & {
   prior: string
   parent: string
   fork: string | null
+  projectID: string
+  workspace: string | null
+  lastSeq: number | null
   related: number
   busy: number
 }
@@ -76,8 +90,9 @@ type Row = Omit<Evidence, 'related' | 'busy'> & {
 // UNION bounds the walk even with a cycle. A valid chain reaches a root
 // without leaving the child's local directory or project.
 const rows = `select c.id childID, c.parent_id parent, c.fork_session_id fork,
+  c.project_id projectID, c.workspace_id workspace,
   c.time_busy busyAt, c.time_idle idleAt, c.idle_outcome outcome, c.time_updated updated,
-  m.type lastType, m.time_created lastAt,
+  m.type lastType, m.seq lastSeq, m.time_created lastAt,
   (select json_group_array(prev.time_created order by prev.seq) from session_message prev
     where prev.session_id=c.id and prev.type='idle' and prev.seq<m.seq
       and case when json_valid(prev.data) then coalesce(json_extract(prev.data,'$.outcome')=c.idle_outcome,1) else 1 end) prior,
@@ -97,49 +112,93 @@ const rows = `select c.id childID, c.parent_id parent, c.fork_session_id fork,
     select max(seq) from session_message where session_id=c.id)
   where c.directory=? and c.workspace_id is null and c.parent_id is not null and `
 
-function messages(db: Database, parent: string, prior: Map<string, number[]>, now: number) {
+// SQLite text functions can stop at NUL. Check the bytes before projecting a
+// header. Reject duplicate keys rather than mixing SQLite and JS key selection.
+function projection(column: 'payload' | 'data') {
+  return `case
+    when typeof(${column}) <> 'text' or length(cast(${column} as blob)) > 1048576
+      or instr(cast(${column} as blob),x'00') or not json_valid(${column}) then null
+    when exists (select 1 from json_tree(${column}) where typeof(key)='text'
+      group by parent, key having count(*)>1) then null
+    when json_type(${column},'$.metadata.source') is null then ${column === 'data' ? column : 'null'}
+    when json_type(${column},'$.metadata.source')='text' then
+      json_object('metadata',json_extract(${column},'$.metadata'),
+        'text',substr(json_extract(${column},'$.text'),1,2049)) end as evidence`
+}
+
+type Message = { evidence: string | null; at: number; seq: number }
+type NoticeWithSeq = Notice & { seq: number }
+
+// An unrecognized message is a barrier, never a reason to accept older evidence.
+function classify(row: Message, parent: string, directory: string, now: number) {
+  if (!row.evidence) return
+  let data
+  try {
+    data = JSON.parse(row.evidence)
+  } catch {
+    return
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return
+  const meta = data.metadata
+  const source = meta?.source
+  if (source === undefined) {
+    if (isKnownNonReport(data, row.at, directory, parent, now)) return 'skip'
+    return
+  }
+  if (typeof source !== 'string' || !source || source.trim() !== source) return
+  const line = typeof data.text === 'string' ? data.text.split('\n', 1)[0] : ''
+  if (source !== 'subagent') {
+    if ('childID' in meta || 'notice' in meta || 'instruction' in meta) return
+    if (/^\s*<background-result\b.*\bkind="subagent"/.test(line)) return
+    return 'skip'
+  }
+  const id = meta.childID
+  if ('notice' in meta || 'instruction' in meta) return
+  const notice: Notice = { at: row.at, state: meta.state, line }
+  if (typeof id !== 'string' || !id || line.length > 2048) return
+  // Outstanding work changes the header, not the job's stored outcome. Its
+  // owner is known, but this message cannot satisfy a terminal receipt.
+  const state = headerState(id, line)
+  if (!state || (state !== notice.state && !(state === 'running' && notice.state === 'completed'))) return
+  return { id, notice }
+}
+
+function messages(
+  db: Database,
+  parent: string,
+  prior: Map<string, number[]>,
+  now: number,
+  directory: string,
+) {
   const pending = new Set<string>()
-  const latest = new Map<string, Notice>()
+  const latest = new Map<string, NoticeWithSeq>()
   const needed = new Set(prior.keys())
-  for (const { payload } of db
-    .query<{ payload: string }, [string]>(
-      "select payload from session_inbox where session_id=? and type='synthetic'",
+  for (const row of db
+    .query<Message, [string]>(
+      `select 0 as at, 0 as seq, ${projection('payload')} from session_inbox where session_id=? and type='synthetic'`,
     )
     .iterate(parent)) {
-    try {
-      const data = JSON.parse(payload)
-      if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('invalid payload')
-      const source = data.metadata?.source
-      if (typeof source !== 'string' || !source.trim()) throw Error('missing notification source')
-      if (source !== 'subagent') continue
-      const id = data.metadata.childID
-      if (typeof id !== 'string' || !id) throw Error('missing child')
-      pending.add(id)
-    } catch {
-      return { pending: needed, latest }
-    }
+    const result = classify(row, parent, directory, now)
+    if (!result) return { pending: needed, latest }
+    if (result === 'skip') continue
+    const { id } = result
+    pending.add(id)
   }
   const delivered = db.query<
-    Notice & { id: string | null; source: string | null },
+    Message,
     [string]
-  >(`select time_created as at,
-    case when json_valid(data) then json_extract(data,'$.metadata.source') end source,
-    case when json_valid(data) then json_extract(data,'$.metadata.childID') end id,
-    case when json_valid(data) then json_extract(data,'$.metadata.state') end state,
-    case when json_valid(data) then substr(json_extract(data,'$.text'),1,2049) end line from session_message
+  >(`select time_created as at, seq, ${projection('data')} from session_message
     where session_id=? and type='synthetic' order by seq desc`)
   for (const n of delivered.iterate(parent)) {
-    // An unassignable newer message prevents fallback to older evidence.
-    if (typeof n.source !== 'string' || !n.source.trim()) break
-    if (n.source !== 'subagent') continue
-    if (typeof n.id !== 'string' || !n.id) break
-    if (!needed.has(n.id)) continue
-    const line = typeof n.line === 'string' ? n.line.split('\n', 1)[0] : ''
-    const notice = { at: n.at, state: n.state, line: line.length <= 2048 ? line : '' }
-    const first = latest.get(n.id)
-    const earlier = prior.get(n.id)!
-    if (!first) latest.set(n.id, notice)
-    else if (first.state === notice.state && matchesNotice(n.id, notice)) {
+    const result = classify(n, parent, directory, now)
+    if (!result) break
+    if (result === 'skip') continue
+    const { id, notice } = result
+    if (!needed.has(id)) continue
+    const first = latest.get(id)
+    const earlier = prior.get(id)!
+    if (!first) latest.set(id, { ...notice, seq: n.seq })
+    else if (first.state === notice.state && matchesNotice(id, notice)) {
       const idle = earlier.at(-1)
       if (
         idle != null &&
@@ -151,7 +210,7 @@ function messages(db: Database, parent: string, prior: Map<string, number[]>, no
       )
         earlier.pop()
     }
-    if (!earlier.length) needed.delete(n.id)
+    if (!earlier.length) needed.delete(id)
     if (!needed.size) break
   }
   // One delayed report cannot cover two matching outcomes. Sufficient reports
@@ -160,32 +219,244 @@ function messages(db: Database, parent: string, prior: Map<string, number[]>, no
   return { pending, latest }
 }
 
+type Evaluated = {
+  row: Row
+  item: Item
+  notice: NoticeWithSeq | undefined
+}
+
+function evaluate(db: Database, req: Request, now: number): { items: Evaluated[]; next: string | null } {
+  validate(db)
+  const where = req.ids
+    ? 'c.id in (select value from json_each(?))'
+    : req.after === null
+      ? "c.id>= ''"
+      : 'c.id>?'
+  const args = req.ids ? [JSON.stringify(req.ids)] : req.after === null ? [] : [req.after]
+  const list = db
+    .query<Row, (string | null)[]>(rows + where + ' order by c.id limit 100')
+    .all(req.directory, ...args)
+  const families = new Map<string, Map<string, number[]>>()
+  for (const r of list)
+    if (r.related) {
+      if (!families.has(r.parent)) families.set(r.parent, new Map())
+      families.get(r.parent)!.set(r.childID, JSON.parse(r.prior))
+    }
+  const notices = new Map(
+    [...families].map(([parent, prior]) => [parent, messages(db, parent, prior, now, req.directory)]),
+  )
+  const items = list.map((r) => {
+    const family = notices.get(r.parent)
+    const evidence = { ...r, related: !!r.related, busy: !!r.busy || !!family?.pending.has(r.childID) }
+    const notice = family?.latest.get(r.childID)
+    return { row: r, item: decide(evidence, notice, now), notice }
+  })
+  return { items, next: !req.ids && list.length === 100 ? list[99].childID : null }
+}
+
 export function batch(db: Database, req: Request, now = Date.now()): Page {
   return db.transaction(() => {
-    validate(db)
-    const where = req.ids
-      ? 'c.id in (select value from json_each(?))'
-      : req.after === null
-        ? "c.id>= ''"
-        : 'c.id>?'
-    const args = req.ids ? [JSON.stringify(req.ids)] : req.after === null ? [] : [req.after]
-    const list = db
-      .query<Row, (string | null)[]>(rows + where + ' order by c.id limit 100')
-      .all(req.directory, ...args)
-    const families = new Map<string, Map<string, number[]>>()
-    for (const r of list)
-      if (r.related) {
-        if (!families.has(r.parent)) families.set(r.parent, new Map())
-        families.get(r.parent)!.set(r.childID, JSON.parse(r.prior))
-      }
-    const notices = new Map(
-      [...families].map(([parent, prior]) => [parent, messages(db, parent, prior, now)]),
-    )
-    const items = list.map((r) => {
-      const family = notices.get(r.parent)
-      const evidence = { ...r, related: !!r.related, busy: !!r.busy || !!family?.pending.has(r.childID) }
-      return { ...decide(evidence, family?.latest.get(r.childID), now), parent: r.parent, fork: r.fork }
-    })
-    return { items, next: !req.ids && list.length === 100 ? list[99].childID : null }
+    const { items, next } = evaluate(db, req, now)
+    return {
+      items: items.map(({ row, item }) => ({ ...item, parent: row.parent, fork: row.fork })),
+      next,
+    }
   })()
+}
+
+// The stamp covers identities and timing only. Message bodies stay out of it.
+function stampOf(directory: string, row: Row, notice: NoticeWithSeq) {
+  const bound = JSON.stringify([
+    row.childID,
+    row.parent,
+    row.projectID,
+    directory,
+    row.workspace,
+    row.busyAt,
+    row.idleAt,
+    row.updated,
+    row.lastSeq,
+    row.lastType,
+    row.lastAt,
+    row.outcome,
+    row.lastOutcome,
+    notice.seq,
+    notice.at,
+    notice.state,
+  ])
+  return createHash('sha256').update(bound).digest('hex')
+}
+
+export function candidates(
+  db: Database,
+  directory: string,
+  after: string | null,
+  now = Date.now(),
+): Array<{ childID: string; candidate?: Candidate }> {
+  return db.transaction(() => {
+    const { items } = evaluate(db, { directory, after }, now)
+    return items.map(({ row, item, notice }) => {
+      if (item.decision !== 'candidate' || !notice) return { childID: row.childID }
+      return {
+        childID: row.childID,
+        candidate: {
+          childID: row.childID,
+          parent: row.parent,
+          projectID: row.projectID,
+          noticeSeq: notice.seq,
+          noticeAt: notice.at,
+          noticeState: notice.state,
+          stamp: stampOf(directory, row, notice),
+        },
+      }
+    })
+  })()
+}
+
+function validCandidate(c: Candidate) {
+  return (
+    !!c &&
+    typeof c === 'object' &&
+    typeof c.childID === 'string' &&
+    c.childID.length > 0 &&
+    typeof c.parent === 'string' &&
+    c.parent.length > 0 &&
+    typeof c.projectID === 'string' &&
+    c.projectID.length > 0 &&
+    typeof c.stamp === 'string' &&
+    c.stamp.length > 0 &&
+    Number.isSafeInteger(c.noticeSeq) &&
+    c.noticeSeq >= 0
+  )
+}
+
+function globalQuiet(db: Database) {
+  const row = db
+    .query(
+      `select 1 from session_v2
+        where time_suspended is not null or time_compacting is not null
+          or doorbell<>0 or resume_attempts<>0
+      union all select 1 from session_inbox
+      union all select 1 from job
+      union all select 1 from automation
+      limit 1`,
+    )
+    .get()
+  return !row
+}
+
+// Every ancestor is checked for execution occupancy, retry, compaction,
+// inbox and job records. Missing or cyclic ancestry is unknown state.
+function ancestorBusy(db: Database, parent: string) {
+  const seen = new Set<string>()
+  let id: string | null = parent
+  while (id !== null) {
+    if (seen.has(id) || seen.size >= 1000) throw Error('unverified ancestry')
+    seen.add(id)
+    const row = db
+      .query<
+        {
+          parent_id: string | null
+          suspended: number | null
+          compacting: number | null
+          doorbell: number
+          resume: number
+          inbox: number
+          job: number
+        },
+        [string]
+      >(
+        `select s.parent_id, s.time_suspended suspended, s.time_compacting compacting,
+          s.doorbell, s.resume_attempts resume,
+          exists(select 1 from session_inbox i where i.session_id=s.id) inbox,
+          exists(select 1 from job j where j.session_id=s.id or j.child_session_id=s.id) job
+          from session_v2 s where s.id=?`,
+      )
+      .get(id)
+    if (!row) throw Error('unverified ancestry')
+    if (
+      row.suspended !== null ||
+      row.compacting !== null ||
+      row.doorbell !== 0 ||
+      row.resume !== 0 ||
+      row.inbox ||
+      row.job
+    )
+      return true
+    id = row.parent_id
+  }
+  return false
+}
+
+export function recheck(
+  db: Database,
+  directory: string,
+  c: Candidate,
+  maintenance: boolean,
+  now = Date.now(),
+): 'ok' | 'skip' | 'occupied' {
+  return db.transaction(() => {
+    validate(db)
+    if (maintenance && !globalQuiet(db)) return 'occupied'
+    if (!validCandidate(c)) return 'skip'
+    const { items } = evaluate(db, { directory, after: null, ids: [c.childID] }, now)
+    const found = items.find((e) => e.row.childID === c.childID)
+    if (!found || found.item.decision !== 'candidate' || !found.notice) return 'skip'
+    if (found.row.parent !== c.parent || found.row.projectID !== c.projectID) return 'skip'
+    if (
+      found.notice.seq !== c.noticeSeq ||
+      found.notice.at !== c.noticeAt ||
+      found.notice.state !== c.noticeState
+    )
+      return 'skip'
+    if (stampOf(directory, found.row, found.notice) !== c.stamp) return 'skip'
+    if (ancestorBusy(db, found.row.parent)) return 'skip'
+    return 'ok'
+  })()
+}
+
+export function quiet(db: Database): boolean {
+  return db.transaction(() => {
+    validate(db)
+    return globalQuiet(db)
+  })()
+}
+
+export function confirmed(db: Database, directory: string, c: Candidate): boolean {
+  try {
+    return db.transaction(() => {
+      validate(db)
+      if (!validCandidate(c)) return false
+      if (db.query('select 1 from session_v2 where id=?').get(c.childID)) return false
+      const parent = db
+        .query<{ directory: string; project_id: string; workspace_id: string | null }, [string]>(
+          'select directory, project_id, workspace_id from session_v2 where id=?',
+        )
+        .get(c.parent)
+      if (
+        !parent ||
+        parent.directory !== directory ||
+        parent.project_id !== c.projectID ||
+        parent.workspace_id !== null
+      )
+        return false
+      const receipt = db
+        .query<Message, [string, number]>(
+          `select time_created as at, seq, ${projection('data')} from session_message
+            where session_id=? and seq=? and type='synthetic'`,
+        )
+        .get(c.parent, c.noticeSeq)
+      if (!receipt || receipt.at !== c.noticeAt) return false
+      const result = classify(receipt, c.parent, directory, Date.now())
+      return (
+        !!result &&
+        result !== 'skip' &&
+        result.id === c.childID &&
+        result.notice.state === c.noticeState &&
+        matchesNotice(c.childID, result.notice)
+      )
+    })()
+  } catch {
+    return false
+  }
 }

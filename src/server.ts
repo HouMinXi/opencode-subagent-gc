@@ -2,17 +2,24 @@ import { isAbsolute, join, dirname } from 'node:path'
 import { realpathSync, statSync, readFileSync, lstatSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { Scope, Pool, events, type Change } from './runtime.ts'
-import { rpc, type Query, type Result } from './rpc.ts'
+import { maintenanceInput, rpc, type Query, type Result } from './rpc.ts'
+import { executor, type Sessions } from './execution.ts'
+import type { Summary } from './sweep.ts'
 
 interface Context {
   app: { version: string }
   location: { directory: string; workspaceID?: string }
   options?: Record<string, unknown>
+  session?: unknown
   event: { subscribe(options: { types: string[]; signal: AbortSignal }): AsyncIterable<Change> }
   rpc: {
     register(
       definition: typeof rpc,
-      handlers: { preview: (q: Query, context?: { signal: AbortSignal }) => Promise<Result> },
+      handlers: {
+        preview: (q: Query, context?: { signal: AbortSignal }) => Promise<Result>
+        status: (q: unknown) => Promise<Summary>
+        maintenance: (q: unknown, context?: { signal: AbortSignal }) => Promise<Summary | { state: 'busy' }>
+      },
     ): Promise<{ dispose(): Promise<void> }>
   }
 }
@@ -74,6 +81,12 @@ export default {
     let controller: AbortController | undefined
     let retry: ReturnType<typeof setTimeout> | undefined
     let closed = false
+    const sessions = ctx.session as Sessions | undefined
+    const execution = executor(
+      ctx.location.directory,
+      scope ? sessions : undefined,
+      () => !!controller && !closed && local(ctx),
+    )
     async function listen(reconnect = true) {
       if (!scope || closed || controller) return
       const ac = (controller = new AbortController())
@@ -85,6 +98,7 @@ export default {
           const message = await next
           if (message.done || ac.signal.aborted) break
           reconnect = true
+          if (message.value.type === 'session.moved') execution.cancel()
           scope.event(message.value)
           next = stream.next()
         }
@@ -93,12 +107,20 @@ export default {
       } finally {
         ac.abort()
         controller = undefined
+        execution.cancel()
         scope.invalidate()
         if (!closed && reconnect) retry = setTimeout(() => void listen(false), 1000)
       }
     }
     const registration = await ctx.rpc
       .register(rpc, {
+        async status() {
+          return execution.status()
+        },
+        async maintenance(q, context) {
+          if (!maintenanceInput(q)) throw Error('invalid maintenance request')
+          return execution.run('maintenance', context?.signal)
+        },
         async preview(q, context) {
           context?.signal.throwIfAborted()
           if (!scope || closed) return { status: 'unavailable', reason: 'offline' }
@@ -115,8 +137,10 @@ export default {
         throw err
       })
     void listen()
+    execution.schedule()
     return async () => {
       closed = true
+      execution.close()
       clearTimeout(retry)
       controller?.abort()
       await Promise.all([scope?.dispose(), registration.dispose()])

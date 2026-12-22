@@ -33,9 +33,14 @@ export type Notice = { at: number; state: string; line: string }
 const header =
   /^<background-result kind="subagent" sessionID="([^"\r\n]+)" state="([a-z]+)" description="[^"\r\n]*">$/
 
+export function headerState(childID: string, line: string) {
+  const match = header.exec(line)
+  return match?.[1] === childID ? match[2] : undefined
+}
+
 export function matchesNotice(childID: string, notice: Notice) {
-  const match = header.exec(notice.line)
-  return match?.[1] === childID && match[2] === notice.state && notice.state !== 'running'
+  const state = headerState(childID, notice.line)
+  return state !== undefined && state === notice.state && state !== 'running'
 }
 
 export function decide(row: Evidence, notice: Notice | undefined, now: number): Item {

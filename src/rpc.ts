@@ -78,7 +78,7 @@ function schema(valid: (v: unknown) => boolean) {
       version: 1 as const,
       vendor: 'opencode-subagent-gc',
       validate(value: unknown) {
-        return valid(value) ? { value } : { issues: [{ message: 'Invalid preview object' }] }
+        return valid(value) ? { value } : { issues: [{ message: 'Invalid subagent GC request or response' }] }
       },
     },
   }
@@ -86,8 +86,39 @@ function schema(valid: (v: unknown) => boolean) {
 const input = schema(
   (v) => exact(v, []) || (exact(v, ['generation', 'offset']) && text(v.generation) && uint(v.offset)),
 )
+function validSummary(v: unknown) {
+  const counts = ['examined', 'skipped', 'sent', 'confirmed', 'unknown']
+  if (!exact(v, ['state', 'mode', 'reason', 'more', ...counts]) || !counts.every((k) => uint(v[k])))
+    return false
+  return (
+    ['auto', 'preview', 'maintenance'].some((m) => v.mode === m) &&
+    typeof v.more === 'boolean' &&
+    text(v.state) &&
+    text(v.reason) &&
+    [
+      'running/none',
+      'idle/none',
+      'disabled/permission',
+      'blocked/pending',
+      'stopped/cancelled',
+      'stopped/occupied',
+      'stopped/deadline',
+      'stopped/check',
+    ].includes(`${v.state}/${v.reason}`) &&
+    Number(v.examined) === Number(v.skipped) + Number(v.sent) &&
+    Number(v.sent) === Number(v.confirmed) + Number(v.unknown)
+  )
+}
+export const maintenanceInput = (v: unknown) => exact(v, ['confirm']) && v.confirm === 'one-batch'
 export const rpc = {
   id: 'opencode-subagent-gc',
   events: {},
-  methods: { preview: { input, output: schema(validResult) } },
+  methods: {
+    preview: { input, output: schema(validResult) },
+    status: { input: schema((v) => exact(v, [])), output: schema(validSummary) },
+    maintenance: {
+      input: schema(maintenanceInput),
+      output: schema((v) => validSummary(v) || (exact(v, ['state']) && v.state === 'busy')),
+    },
+  },
 }
