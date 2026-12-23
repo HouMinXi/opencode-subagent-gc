@@ -109,10 +109,24 @@ function validSummary(v: unknown): v is import('./sweep.ts').Summary {
     Number(v.sent) === Number(v.confirmed) + Number(v.unknown)
   )
 }
+function validCounters(
+  v: Record<string, unknown>,
+): v is Record<string, unknown> & { batches: number; sent: number; confirmed: number } {
+  return uint(v.batches) && uint(v.sent) && uint(v.confirmed) && v.confirmed <= v.sent
+}
 function validStats(v: unknown) {
-  if (!exact(v, ['batches', 'sent', 'confirmed', 'last'])) return false
+  if (!exact(v, ['batches', 'sent', 'confirmed', 'last', 'process'])) return false
+  const total = v.process
+  if (
+    total !== null &&
+    (!exact(total, ['epoch', 'batches', 'sent', 'confirmed']) ||
+      !text(total.epoch) ||
+      !validCounters(total) ||
+      total.batches === 0)
+  )
+    return false
+  if (!validCounters(v)) return false
   const { batches, sent, confirmed, last } = v
-  if (!uint(batches) || !uint(sent) || !uint(confirmed) || confirmed > sent) return false
   if (batches === 0) return last === null && sent === 0
   const reasons = ['ancestorBusy', 'ineligible', 'ownership', 'changed']
   const numbers = [

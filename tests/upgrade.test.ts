@@ -126,12 +126,22 @@ test('hot upgrades isolate preview workers but share the execution lock', async 
     )
     try {
       const run = (api: Handlers) => api.maintenance({ confirm: 'one-batch' })
+      const before = (await previous.api.stats({})).process
       const first = run(previous.api)
+      expect((await next.api.stats({})).process).toEqual(before)
       const [oldResult, concurrent] = await Promise.all([first, run(next.api)])
       expect(oldResult).toMatchObject({ state: 'idle', sent: 0 })
       expect(concurrent).toEqual({ state: 'busy' })
       expect(await run(next.api)).toMatchObject({ state: 'idle', examined: 1, skipped: 1, sent: 0 })
-      expect(await next.api.stats({})).toMatchObject({ batches: 1, last: { ownership: 1 } })
+      const snapshot = await next.api.stats({})
+      expect(snapshot).toMatchObject({ batches: 1, last: { ownership: 1 } })
+      expect(snapshot.process).toMatchObject({ batches: (before?.batches ?? 0) + 2 })
+      expect((await previous.api.stats({})).process).toEqual(snapshot.process)
+      expect((await sibling.api.stats({})).process).toBeNull()
+      const peer = await start(current, directory, '?peer')
+      instances.unshift(peer)
+      expect(await peer.api.stats({})).toMatchObject({ batches: 0, last: null, process: snapshot.process })
+      await instances.shift()!.dispose()
     } finally {
       unlinkSync(permit)
     }

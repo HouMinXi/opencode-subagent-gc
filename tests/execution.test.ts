@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test'
 import { chmodSync, mkdirSync, writeFileSync, rmSync, existsSync } from 'node:fs'
 import { fixture } from './fixture.ts'
+import { executor } from '../src/execution.ts'
 import plugin from '../src/server.ts'
 import { rpc } from '../src/rpc.ts'
 
@@ -77,6 +78,7 @@ test('guarded execution, concurrent requests, lost result and recovery across re
   let dispose = await start()
   try {
     const stats = () => handlers.stats({})
+    const baseline = (await stats()).process
     expect(await stats()).toMatchObject({ batches: 0, confirmed: 0, last: null })
     expect(await handlers.maintenance(confirm)).toMatchObject({ state: 'disabled', sent: 0 })
     expect(reads).toBe(0)
@@ -121,6 +123,41 @@ test('guarded execution, concurrent requests, lost result and recovery across re
     })
     const validate = rpc.methods.stats.output['~standard'].validate
     expect(validate(done)).toHaveProperty('value')
+    expect(done.process).toMatchObject({
+      batches: (baseline?.batches ?? 0) + 3,
+      sent: (baseline?.sent ?? 0) + 2,
+      confirmed: (baseline?.confirmed ?? 0) + 1,
+    })
+    const totals = done.process!
+    expect(totals.epoch).toBeTruthy()
+    expect(validate({ ...done, process: null })).toHaveProperty('value')
+    for (const [field, value] of [
+      ['batches', -1],
+      ['batches', 1.5],
+      ['sent', -1],
+      ['sent', 1.5],
+      ['confirmed', -1],
+      ['confirmed', 0.5],
+      ['epoch', 123],
+    ] as const)
+      expect(validate({ ...done, process: { ...totals, [field]: value } })).toHaveProperty('issues')
+    const unavailable = executor('/lab/work', undefined, () => false)
+    try {
+      expect(unavailable.stats().process).toBeNull()
+    } finally {
+      unavailable.close()
+    }
+    for (const change of [
+      { batches: 0 },
+      { sent: -1 },
+      { confirmed: totals.sent + 1 },
+      { epoch: '' },
+      { childID: 'c' },
+    ])
+      expect(validate({ ...done, process: { ...totals, ...change } })).toHaveProperty('issues')
+    const detached = await stats()
+    detached.process!.sent = 0
+    expect((await stats()).process!.sent).toBe((baseline?.sent ?? 0) + 2)
     expect(done.last!.historyBytes).toBeGreaterThan(0)
     for (const change of [{ historyRows: -1 }, { historyBytes: 0.5 }, { noticeHolds: 1 }])
       expect(validate({ ...done, last: { ...done.last, ...change } })).toHaveProperty('issues')
@@ -143,3 +180,54 @@ test('guarded execution, concurrent requests, lost result and recovery across re
     for (const path of [pending, permit, config]) rmSync(path, { force: true })
   }
 }, 12000)
+
+test('process totals retain the last 64 directories by completion, not query time', async () => {
+  const db = fixture()
+  mkdirSync('/lab/home/.config', { recursive: true, mode: 0o700 })
+  const sessions = {
+    async get(): Promise<never> {
+      throw Error('empty directory')
+    },
+    async remove(): Promise<never> {
+      throw Error('unexpected removal')
+    },
+  }
+  const open = (i: number) => executor(`/lab/work/history-${i}`, sessions, () => true)
+  const read = (i: number) => {
+    const gc = open(i)
+    try {
+      return gc.stats().process
+    } finally {
+      gc.close()
+    }
+  }
+  const finish = async (i: number) => {
+    const path = `/lab/work/history-${i}`
+    mkdirSync(path, { recursive: true })
+    writeFileSync(permit, JSON.stringify({ ...receipt, directory: path }), { mode: 0o600 })
+    const gc = open(i)
+    try {
+      expect(await gc.run('maintenance')).toMatchObject({ state: 'idle', sent: 0 })
+      return gc.stats().process!
+    } finally {
+      gc.close()
+    }
+  }
+  try {
+    const first = await finish(0)
+    const second = await finish(1)
+    for (let i = 2; i < 64; i++) await finish(i)
+    expect(read(0)).toEqual(first)
+    expect(await finish(0)).toEqual({ ...first, batches: 2 })
+    expect(read(1)).toEqual(second)
+    await finish(64)
+    expect(read(0)?.batches).toBe(2)
+    expect(read(1)).toBeNull()
+    const restarted = await finish(1)
+    expect(restarted.epoch).not.toBe(second.epoch)
+    expect(restarted.batches).toBe(1)
+  } finally {
+    rmSync(permit, { force: true })
+    db.close()
+  }
+}, 15000)

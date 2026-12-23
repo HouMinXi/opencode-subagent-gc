@@ -6,10 +6,31 @@ import type { Check } from './recycle-worker.ts'
 import type { HistoryMetrics } from './reader.ts'
 import { emptyMetrics, sweep, type BatchMetrics, type Mode, type Summary } from './sweep.ts'
 
-export type Stats = {
-  batches: number
-  sent: number
-  confirmed: number
+type Counters = { batches: number; sent: number; confirmed: number }
+type ProcessTotals = Counters & { epoch: string }
+
+// Share completed counts, never the executor's scheduling inputs or a session ID.
+const totalsKey = Symbol.for('opencode-subagent-gc.totals.v1')
+const totals = ((globalThis as typeof globalThis & { [totalsKey]?: Map<string, ProcessTotals> })[
+  totalsKey
+] ??= new Map<string, ProcessTotals>())
+
+function accumulate(counts: Counters, summary: Summary) {
+  counts.batches++
+  counts.sent += summary.sent
+  counts.confirmed += summary.confirmed
+}
+
+function record(directory: string, summary: Summary) {
+  const counts = totals.get(directory) ?? { epoch: crypto.randomUUID(), batches: 0, sent: 0, confirmed: 0 }
+  accumulate(counts, summary)
+  totals.delete(directory)
+  totals.set(directory, counts)
+  if (totals.size > 64) totals.delete(totals.keys().next().value!)
+}
+
+export type Stats = Counters & {
+  process: ProcessTotals | null
   last: (BatchMetrics & HistoryMetrics & { elapsedMs: number; summary: Summary }) | null
 }
 
@@ -103,7 +124,7 @@ export function executor(
   let closed = false
   let revision = 0
   let active = false
-  const stats: Stats = { batches: 0, sent: 0, confirmed: 0, last: null }
+  const stats: Omit<Stats, 'process'> = { batches: 0, sent: 0, confirmed: 0, last: null }
   const permit = () => (!closed && sessions && enabled() ? readPermit(directory) : undefined)
 
   async function run(
@@ -180,9 +201,8 @@ export function executor(
       lock.held = active = false
       reader?.close()
     }
-    stats.batches++
-    stats.sent += last.sent
-    stats.confirmed += last.confirmed
+    record(directory, last)
+    accumulate(stats, last)
     stats.last = { ...metrics, ...history, elapsedMs: Math.round(time.now() - started), summary: last }
     return { ...last }
   }
@@ -232,7 +252,8 @@ export function executor(
   return {
     schedule: () => schedule(),
     run: (mode: 'maintenance', signal?: AbortSignal) => run(mode, signal),
-    stats: () => structuredClone(stats),
+    stats: (): Stats =>
+      structuredClone({ ...stats, process: sessions ? (totals.get(directory) ?? null) : null }),
     cancel() {
       revision++
     },

@@ -15,6 +15,18 @@ tail = "incomplete tail cannot request"
 plan = "page and final check use ordered id lookups"
 upgrade = "hot upgrades isolate preview workers"
 cases = [
+    ("execution", "'opencode-subagent-gc.totals.v1'", "import.meta.path", "upgrade", upgrade),
+    ("execution", "counts.sent += summary.sent", "counts.sent += summary.confirmed", "execution", stats),
+    ("execution", "sessions ? (totals.get(directory) ?? null) : null", "totals.get(directory) ?? null", "execution", stats),
+    ("execution", "totals.size > 64", "totals.size > 65", "execution", "process totals retain"),
+    ("execution", "totals.delete(directory)", "void 0", "execution", "process totals retain"),
+    (
+        "execution",
+        "if (hasPending()) return blank(mode, 'blocked', 'pending')",
+        "if (hasPending()) { record(directory, blank(mode, 'blocked', 'pending')); return blank(mode, 'blocked', 'pending') }",
+        "execution",
+        stats,
+    ),
     ("server", "const path = import.meta.path", "const path = 'shared'", "upgrade", upgrade),
     ("server", "const path = import.meta.path", "const path = import.meta.path + directory", "upgrade", upgrade),
     ("server", "pools.delete(path)", "false", "upgrade", upgrade),

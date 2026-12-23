@@ -210,13 +210,22 @@ test('automatic sweeps use fresh approval, back off on pressure, and share their
     expect(overlapping.ms).toBe(due.ms)
     now += due.ms
     replaceOnLastSend = true
+    const prior = concurrent.stats().process!
+    expect(gc.stats().process).toEqual(prior)
     const active = due.fire()
     expect(gc.status().state).toBe('running')
+    expect(concurrent.stats().process).toEqual(prior)
     await overlapping.fire()
     expect(concurrent.stats().batches).toBe(0)
     expect(queued!.ms).toBe(300000)
     concurrent.close()
     await active
+    expect(gc.stats().process).toEqual({
+      epoch: prior.epoch,
+      batches: prior.batches + 1,
+      sent: prior.sent + 5,
+      confirmed: prior.confirmed + 5,
+    })
     replaceOnLastSend = false
     expect(removed).toHaveLength(220)
     expect(gc.stats().last?.summary).toMatchObject({ state: 'stopped', reason: 'cancelled', confirmed: 5 })
