@@ -17,6 +17,7 @@ export type Summary = {
 }
 
 export type BatchMetrics = {
+  noticeHolds: number
   ancestorBusy: number
   ineligible: number
   ownership: number
@@ -30,6 +31,7 @@ export type BatchMetrics = {
 
 export function emptyMetrics(): BatchMetrics {
   return {
+    noticeHolds: 0,
     ancestorBusy: 0,
     ineligible: 0,
     ownership: 0,
@@ -101,6 +103,7 @@ function hasCandidate(row: PageRow): boolean {
   return (
     !!row &&
     !row.ancestorBusy &&
+    !row.noticeHold &&
     !!row.candidate &&
     validCandidate(row.candidate) &&
     row.candidate.childID === row.childID
@@ -232,7 +235,10 @@ export async function sweep(
 
       if (!row.candidate) {
         if (row.ancestorBusy === true) metrics.ancestorBusy++
-        else metrics.ineligible++
+        else {
+          metrics.ineligible++
+          if (row.noticeHold) metrics.noticeHolds++
+        }
         addSkipped()
         cursor = row.childID
         if (scanned >= scanLimit) return idle(true, cursor)

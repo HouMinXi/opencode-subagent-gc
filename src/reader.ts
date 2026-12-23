@@ -66,6 +66,7 @@ export function openReader() {
     verify(base)
     db.run('PRAGMA query_only=ON')
     validate(db)
+    previews.set(db, undefined)
     return { db, base }
   } catch (err) {
     db.close()
@@ -77,7 +78,8 @@ export type Request = { directory: string; after: string | null; ids?: string[] 
 export type RecordItem = Item & { parent: string; fork: string | null }
 export type Page = { items: RecordItem[]; next: string | null }
 export type { Candidate } from './policy.ts'
-export type PageRow = { childID: string; candidate?: Candidate; ancestorBusy?: boolean }
+export type PageRow = { childID: string; candidate?: Candidate; ancestorBusy?: boolean; noticeHold?: true }
+export type HistoryMetrics = { historyRows: number; historyBytes: number }
 type Row = Omit<Evidence, 'related' | 'busy'> & {
   prior: string
   parent: string
@@ -120,6 +122,7 @@ const rows = `select c.id childID, c.parent_id parent, c.fork_session_id fork,
 // SQLite text functions can stop at NUL. Check the bytes before projecting a
 // header. Reject duplicate keys rather than mixing SQLite and JS key selection.
 function projection(column: 'payload' | 'data') {
+  const text = `json_extract(${column},'$.text')`
   return `case
     when typeof(${column}) <> 'text' or length(cast(${column} as blob)) > 1048576
       or instr(cast(${column} as blob),x'00') or not json_valid(${column}) then null
@@ -128,7 +131,7 @@ function projection(column: 'payload' | 'data') {
     when json_type(${column},'$.metadata.source') is null then ${column === 'data' ? column : 'null'}
     when json_type(${column},'$.metadata.source')='text' then
       json_object('metadata',json_extract(${column},'$.metadata'),
-        'text',substr(json_extract(${column},'$.text'),1,2049)) end as evidence`
+        'text',substr(${text},1,min(2049,coalesce(nullif(instr(${text},char(10)),0)-1,2049)))) end as evidence`
 }
 
 type Message = { evidence: string | null; at: number; seq: number }
@@ -168,12 +171,88 @@ function classify(row: Message, parent: string, directory: string, now: number) 
   return { id, notice }
 }
 
+type Report = { id: string; notice: NoticeWithSeq }
+type Prefix = { consumed: number; reports: Report[] }
+type Preview = {
+  version: number
+  directory: string
+  after: string | null
+  now: number
+  remaining: number
+  parents: Map<string, Prefix>
+}
+
+// Only dedicated read-only connections qualify. data_version is meaningful
+// only on the same connection, inside the transaction that will read the page.
+const previews = new WeakMap<Database, Preview | undefined>()
+
+function previewFor(db: Database, req: Request, now: number): Preview | undefined {
+  if (!previews.has(db)) return
+  const prev = previews.get(db)
+  previews.set(db, undefined)
+  if (req.ids || !Number.isSafeInteger(now)) return
+  const version = db.query('select data_version from pragma_data_version').values()[0]?.[0]
+  if (typeof version !== 'number' || !Number.isSafeInteger(version)) return
+  if (
+    prev &&
+    req.after !== null &&
+    req.after === prev.after &&
+    req.directory === prev.directory &&
+    version === prev.version &&
+    now >= prev.now
+  ) {
+    prev.now = now
+    return prev
+  }
+  return { version, directory: req.directory, after: null, now, remaining: 4096, parents: new Map() }
+}
+
+// Retain only a bounded prefix of validated headers, never message bodies,
+// barriers, inbox results, decisions or permissions. Resume at the first row
+// not yet classified, including an unrecognized row that may be time-sensitive.
+function* history(
+  db: Database,
+  parent: string,
+  directory: string,
+  now: number,
+  preview?: Preview,
+  metrics?: HistoryMetrics,
+) {
+  let prefix = preview?.parents.get(parent)
+  if (!prefix && preview && preview.parents.size < 64) {
+    prefix = { consumed: 0, reports: [] }
+    preview.parents.set(parent, prefix)
+  }
+  if (prefix) yield* prefix.reports
+  const delivered = db.query<Message, [string, number]>(
+    `select time_created as at, seq, ${projection('data')} from session_message
+     where session_id=? and type='synthetic' order by seq desc limit -1 offset ?`,
+  )
+  for (const n of delivered.iterate(parent, prefix?.consumed ?? 0)) {
+    if (metrics) {
+      metrics.historyRows++
+      metrics.historyBytes += Buffer.byteLength(n.evidence ?? '')
+    }
+    const result = classify(n, parent, directory, now)
+    if (!result) break
+    const report = result === 'skip' ? undefined : { id: result.id, notice: { ...result.notice, seq: n.seq } }
+    if (preview && prefix && preview.remaining > 0) {
+      preview.remaining--
+      prefix.consumed++
+      if (report) prefix.reports.push(report)
+    }
+    if (report) yield report
+  }
+}
+
 function messages(
   db: Database,
   parent: string,
   prior: Map<string, number[]>,
   now: number,
   directory: string,
+  preview?: Preview,
+  metrics?: HistoryMetrics,
 ) {
   const pending = new Set<string>()
   const latest = new Map<string, NoticeWithSeq>()
@@ -189,29 +268,20 @@ function messages(
     const { id } = result
     pending.add(id)
   }
-  const delivered = db.query<
-    Message,
-    [string]
-  >(`select time_created as at, seq, ${projection('data')} from session_message
-    where session_id=? and type='synthetic' order by seq desc`)
-  for (const n of delivered.iterate(parent)) {
-    const result = classify(n, parent, directory, now)
-    if (!result) break
-    if (result === 'skip') continue
-    const { id, notice } = result
+  for (const { id, notice } of history(db, parent, directory, now, preview, metrics)) {
     if (!needed.has(id)) continue
     const first = latest.get(id)
     const earlier = prior.get(id)!
-    if (!first) latest.set(id, { ...notice, seq: n.seq })
+    if (!first) latest.set(id, notice)
     else if (first.state === notice.state && matchesNotice(id, notice)) {
       const idle = earlier.at(-1)
       if (
         idle != null &&
         Number.isSafeInteger(idle) &&
         idle >= 0 &&
-        Number.isSafeInteger(n.at) &&
-        n.at > idle &&
-        n.at <= now
+        Number.isSafeInteger(notice.at) &&
+        notice.at > idle &&
+        notice.at <= now
       )
         earlier.pop()
     }
@@ -235,9 +305,12 @@ function evaluate(
   db: Database,
   req: Request,
   now: number,
-  earlyAncestors = false,
+  {
+    earlyAncestors,
+    preview,
+    metrics,
+  }: { earlyAncestors?: boolean; preview?: Preview; metrics?: HistoryMetrics },
 ): { items: Evaluated[]; next: string | null } {
-  validate(db)
   const where = req.ids
     ? 'c.id in (select value from json_each(?))'
     : req.after === null
@@ -260,7 +333,7 @@ function evaluate(
   const notices = new Map(
     [...families]
       .filter(([parent]) => !blocked.has(parent))
-      .map(([parent, prior]) => [parent, messages(db, parent, prior, now, req.directory)]),
+      .map(([parent, prior]) => [parent, messages(db, parent, prior, now, req.directory, preview, metrics)]),
   )
   const items = list.map((r) => {
     if (r.related && blocked.has(r.parent))
@@ -280,7 +353,13 @@ function evaluate(
 
 export function batch(db: Database, req: Request, now = Date.now()): Page {
   return db.transaction(() => {
-    const { items, next } = evaluate(db, req, now)
+    validate(db)
+    const preview = previewFor(db, req, now)
+    const { items, next } = evaluate(db, req, now, { preview })
+    if (preview && next !== null) {
+      preview.after = next
+      previews.set(db, preview)
+    }
     return {
       items: items.map(({ row, item }) => {
         if (!item) throw Error('missing preview decision')
@@ -319,11 +398,14 @@ export function candidates(
   directory: string,
   after: string | null,
   now = Date.now(),
+  metrics?: HistoryMetrics,
 ): PageRow[] {
   return db.transaction(() => {
-    const { items } = evaluate(db, { directory, after }, now, true)
-    return items.map(({ row, item, notice, ancestorBusy }) => {
+    validate(db)
+    const { items } = evaluate(db, { directory, after }, now, { earlyAncestors: true, metrics })
+    return items.map<PageRow>(({ row, item, notice, ancestorBusy }) => {
       if (ancestorBusy) return { childID: row.childID, ancestorBusy: true }
+      if (item?.reason === 'notice') return { childID: row.childID, noticeHold: true }
       if (item?.decision !== 'candidate' || !notice) return { childID: row.childID }
       return {
         childID: row.childID,
@@ -405,12 +487,13 @@ export function recheck(
   c: Candidate,
   maintenance: boolean,
   now = Date.now(),
+  metrics?: HistoryMetrics,
 ): 'ok' | 'skip' | 'occupied' {
   return db.transaction(() => {
     validate(db)
     if (maintenance && !globalQuiet(db)) return 'occupied'
     if (!validCandidate(c)) return 'skip'
-    const { items } = evaluate(db, { directory, after: null, ids: [c.childID] }, now)
+    const { items } = evaluate(db, { directory, after: null, ids: [c.childID] }, now, { metrics })
     const found = items.find((e) => e.row.childID === c.childID)
     if (!found || found.item?.decision !== 'candidate' || !found.notice) return 'skip'
     if (found.row.parent !== c.parent || found.row.projectID !== c.projectID) return 'skip'

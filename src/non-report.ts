@@ -1,7 +1,9 @@
-const TEXT_LIMIT = 100 * 1024
+const TEXT_LIMIT = 256 * 1024
 
 const RESTART_TEXT =
   'The server restarted while you were working. Continue from where you left off without repeating completed work.'
+const LENGTH_TEXT =
+  'Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.'
 const RESTART_DESC = 'Continuing after restart'
 
 const NUDGE_HEAD = '[SYSTEM REMINDER - SELF-IMPROVEMENT NUDGE]\n'
@@ -60,17 +62,24 @@ function displayPath(p: string, directory: string) {
 
 function validInstructionText(text: string, paths: string[]) {
   if (Buffer.byteLength(text, 'utf8') > TEXT_LIMIT) return false
+  if (text.includes('\0')) return false
   if (/<\/?background-result/i.test(text)) return false
-  const first = `Instructions from: ${paths[0]}\n`
-  if (!text.startsWith(first)) return false
-  let pos = first.length
-  for (let i = 1; i < paths.length; i++) {
-    const marker = `\n\nInstructions from: ${paths[i]}\n`
-    const at = text.indexOf(marker, pos)
-    if (at < 0) return false
-    pos = at + marker.length
+  let pos = 0
+  for (let i = 0; i < paths.length; i++) {
+    if (i > 0) {
+      if (!text.startsWith('\n\n', pos)) return false
+      pos += 2
+    }
+    const header = `Instructions from: ${paths[i]}\n`
+    if (!text.startsWith(header, pos)) return false
+    pos += header.length
+    const boundary = i + 1 < paths.length ? text.indexOf('\n\nInstructions from: ', pos) : -1
+    const end = boundary < 0 ? text.length : boundary
+    const body = text.slice(pos, end)
+    if (!body || /(?:^|\n)Instructions from: /.test(body)) return false
+    pos = end
   }
-  return true
+  return pos === text.length
 }
 
 function matchesNudge(text: string, parent: string) {
@@ -108,7 +117,7 @@ export function isKnownNonReport(
   const text = o.text
   if (typeof text !== 'string') return false
 
-  if (exactKeys(o, ['time', 'text'])) return matchesReminder(text)
+  if (exactKeys(o, ['time', 'text'])) return matchesReminder(text) || text === LENGTH_TEXT
 
   if (exactKeys(o, ['time', 'text', 'description']))
     return o.description === 'self-improving-skills nudge' && matchesNudge(text, parent)

@@ -1,4 +1,4 @@
-"""Offline OpenCode 2.6.6 integration checks for the read-only preview plugin."""
+"""Offline OpenCode integration checks for preview and recycling."""
 
 import base64
 import contextlib
@@ -251,7 +251,7 @@ class Lab:
             if proc.poll() is not None:
                 raise RuntimeError(f"server {port} exited early rc={proc.returncode}")
             status, body = self.api(port, "info")
-            if status == 200 and body.get("version") == "2.6.6" and body.get("pid") == proc.pid:
+            if status == 200 and body.get("version") in ("2.6.6", "2.6.7") and body.get("pid") == proc.pid:
                 return body
             return None
 

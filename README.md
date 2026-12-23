@@ -1,6 +1,6 @@
 # opencode-subagent-gc
 
-OpenCode 2.6.6 的本地子会话清理插件。默认只预览。需要时，可选择自动小批回收，或在维护窗口手动执行一批。插件不把主会话列为删除目标，不直接改数据库，也不向模型注册删除工具。
+OpenCode 2.6.6 和 2.6.7 的本地子会话清理插件。默认只预览。需要时，可选择自动小批回收，或在维护窗口手动执行一批。插件不把主会话列为删除目标，不直接改数据库，也不向模型注册删除工具。
 
 ## 启用前必读：删除不可撤销
 
@@ -16,13 +16,15 @@ OpenCode 2.6.6 的本地子会话清理插件。默认只预览。需要时，�
 
 ## 安装与兼容范围
 
-仅支持 Linux、OpenCode `2.6.6`、默认本地数据目录和用户全局配置中的绝对包目录。请使用本地文件系统，不支持远程工作区或自定义数据库。不要在同一数据库上同时运行多个执行实例。只在可信环境中使用；同账号程序可以更改用户配置，其他插件也可操作会话。
+仅支持 Linux、OpenCode `2.6.6` 或 `2.6.7`、默认本地数据目录和用户全局配置中的绝对包目录。请使用本地文件系统，不支持远程工作区或自定义数据库。不要在同一数据库上同时运行多个执行实例。只在可信环境中使用；同账号程序可以更改用户配置，其他插件也可操作会话。
 
-在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.3` 发布到公共 npm 后适用：
+在 OpenCode `2.6.7` 上，升级到本版后，原有的有效自动回收许可会重新生效，包括符合条件的历史子会话。如果不希望恢复自动回收，请在升级前撤销许可。旧版 `beta.3` 在该宿主上即使显示 `active` 也不会扫描或回收。
+
+在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.4` 发布到公共 npm 后适用：
 
 ```sh
-npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.3" opencode-subagent-gc@0.1.0-beta.3
-realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.3/node_modules/opencode-subagent-gc"
+npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.4" opencode-subagent-gc@0.1.0-beta.4
+realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.4/node_modules/opencode-subagent-gc"
 ```
 
 也可以从已核验的 npm 压缩包解包到自己的新目录。确认该目录有 `package.json` 和 `src/server.ts`。把目录的真实绝对路径作为字符串加入 `~/.config/opencode/opencode.json` 的 `plugins` 数组，保留原有配置。不要只写文件路径、项目配置、软链或包名。不要把本插件配置为自动更新。
@@ -32,6 +34,8 @@ realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.3/node_modules/open
 ## 回收规则
 
 成功子会话在通知送达和会话更新时间中较晚的时刻起等一小时。失败、中断或取消不额外等一小时，但仍须终态与通知一致。追问会重新计时。只处理已核实的同目录叶子子会话。已有下级、派生引用、祖先忙、仍在重试、存在作业或收件箱待办时不删除。无法核实的记录保持暂缓。
+
+**从 beta.3 升级前请先核对历史候选。** 回溯已送达通知时，插件现在能跳过格式完全匹配的宿主输出超限续写提示，以及正文总计不超过 256 KiB（含标题）的目录规则通知。规则路径、标题顺序、分块、时间和字段必须匹配。它们本身不能充当回执。未知消息仍会中止回溯。以前因此暂缓的子会话可能在升级后的自动批次中被删除。
 
 ## 开启一个目录
 
@@ -100,6 +104,8 @@ opencode api post '/api/rpc/opencode-subagent-gc/maintenance?location%5Bdirector
 | 字段 | 含义 |
 | --- | --- |
 | `ancestorBusy` | 分页时祖先忙，跳过的相关行。未读取这些行的通知，不能说它们都已到期。 |
+| `noticeHolds` | 已处理行中因回执证据不足暂缓的数量，包含在 `ineligible` 内，不重复计入跳过总数。 |
+| `historyRows`、`historyBytes` | 执行初筛和删除前复查从父级历史取回的行数和证据字段的 UTF-8 字节数。含重复读取和预读页尾，不含预览、收件箱或删除后单条确认。只累计工作线程已返回的读取，不是磁盘读量。 |
 | `ineligible` | 其他未通过初筛的行，例如等待一小时或缺少回执。 |
 | `ownership`、`changed` | 宿主归属不符、最终复查未通过的行。四类跳过数之和等于 `summary.skipped`。 |
 | `prepared` | 成功创建的删除凭据数，可能因复查未通过而大于发出数。 |
@@ -130,6 +136,8 @@ opencode api post '/api/rpc/opencode-subagent-gc/maintenance?location%5Bdirector
 `hold` 表示暂缓，`wait` 表示还未到期，`candidate` 表示当时满足预览条件。
 已发布的页不会随追问改写。需要最新状态时，用空对象发起新扫描。
 
+预览按页开启短读事务。同一只读连接连续读取同目录的下一页时，只有数据库版本未变且时钟未回退，才能复用已识别的通知头。最多保留 64 个父级、合计 4,096 条历史位置。遇到未知消息就停止，不跨过该位置。收件箱逐页重查；执行初筛、删除前复查和删除后确认均不使用预览缓存。
+
 ### 两种需要暂缓的情况
 
 同一子会话连续失败两次，父会话却只收到一条迟到的失败通知。它可能来自第一轮，也可能来自第二轮。
@@ -154,13 +162,15 @@ python3 tests/host.py
 
 第一条运行判定、文件身份、查询和故障恢复测试。请核对 Bun 输出中的用例数和失败数。分页测试使用与宿主相同的工作区、项目和父级索引，检查按会话编号翻页和逐级查找祖先的路径。
 
-执行命令：`python3 tests/unit.py`。以下为本版本在 Linux 上的一次运行记录：共 111 项，111 通过，0 失败，0 跳过，耗时 26.87 秒。
+历史通知测试还会通过另一个连接修改同一序号的回执，验证下一页不再使用旧证据。
+
+执行命令：`python3 tests/unit.py`。以下为本版本在 Linux 上的一次运行记录：共 121 项，121 通过，0 失败，0 跳过，耗时 23.52 秒。
 
 ```text
- 111 pass
+ 121 pass
  0 fail
- 132784 expect() calls
-Ran 111 tests across 19 files. [26.87s]
+ 132866 expect() calls
+Ran 121 tests across 20 files. [23.52s]
 ```
 
 第二条在临时副本逐项撤掉通知、订阅、祖先检查、调速许可、计时与统计等保护。
@@ -169,7 +179,7 @@ Ran 111 tests across 19 files. [26.87s]
 第三条检查只读约束和分页。脚本分别模拟删除调用、写库尝试和持久变更，要求三次都检出，再复测正常样本。
 `peakKiB` 包含测试进程、样本和工作线程的峰值内存，单位为 1024 字节。耗时包括翻页和核对结果。
 
-最后一条启动真实宿主和本地模拟模型。脚本默认查找 Rune 的 `2.6.6` 可执行文件。
+最后一条启动真实宿主和本地模拟模型。脚本优先查找 Rune 的 `2.6.7` 可执行文件，其次查找 `2.6.6`。
 其他安装位置可把 `opencode-cli` 的绝对路径作为第一个参数。检查末尾是否输出 `PASS` 并返回零。
 这个测试在沙箱内停用插件后重启实验宿主，不修改日常配置。
 

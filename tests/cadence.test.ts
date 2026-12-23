@@ -7,6 +7,9 @@ type Last = NonNullable<Stats['last']>
 function batch(overrides: Partial<Last> = {}): Last {
   return {
     ancestorBusy: 0,
+    noticeHolds: 0,
+    historyRows: 0,
+    historyBytes: 0,
     ineligible: 0,
     ownership: 0,
     changed: 0,

@@ -51,6 +51,7 @@ test('emptyMetrics returns independent zeroed batches', () => {
   const b = emptyMetrics()
   expect(a).toEqual({
     ancestorBusy: 0,
+    noticeHolds: 0,
     ineligible: 0,
     ownership: 0,
     changed: 0,
@@ -69,7 +70,7 @@ test('skip categories partition skipped and metrics fill the provided object in 
   const h = makeOps()
   const rows: Row[] = [
     { childID: 'a', ancestorBusy: true },
-    { childID: 'b' },
+    { childID: 'b', noticeHold: true },
     { childID: 'c', candidate: cand('c') },
     { childID: 'd', candidate: cand('d') },
     { childID: 'e', candidate: cand('e') },
@@ -93,6 +94,7 @@ test('skip categories partition skipped and metrics fill the provided object in 
   expect(result.after).toBeNull()
   expect(metrics).toMatchObject({
     ancestorBusy: 1,
+    noticeHolds: 1,
     ineligible: 1,
     ownership: 1,
     changed: 1,
@@ -216,6 +218,12 @@ test('conflicting busy and candidate evidence never permits dispatch or accelera
   ]
   await sweep('auto', null, h.ops, () => {}, { metrics })
   expect(metrics.backlog).toBeFalse()
+  h.ops.page = async () => [{ childID: 'f', noticeHold: true, candidate: cand('f') }]
+  expect((await sweep('auto', null, h.ops, () => {})).summary).toMatchObject({
+    state: 'stopped',
+    reason: 'check',
+    sent: 0,
+  })
 })
 
 test('auto cap sets backlog only for a valid candidate left on the same page', async () => {

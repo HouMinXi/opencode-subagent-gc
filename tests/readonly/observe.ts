@@ -172,7 +172,8 @@ const measured = records.slice(offset)
 const batches = measured.filter((r) => r === 'batch').length
 const noticeReads = measured.filter((r) => r === 'notices').length
 assert.equal(batches, Math.floor(n / 100) + 1) // exact multiple: final empty read
-assert.equal(noticeReads, Math.ceil(n / 100))
+// The first page needs the oldest receipt. The other pages reuse its scan.
+assert.equal(noticeReads, 1)
 const violations = [...calls, ...records.filter((r) => r === 'write')]
 if (before !== snapshot()) violations.push('persistent')
 host.close()

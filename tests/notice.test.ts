@@ -7,6 +7,8 @@ const NUDGE_PARENT = 'ses_12345678abcdefgh'
 
 const RESTART_TEXT =
   'The server restarted while you were working. Continue from where you left off without repeating completed work.'
+const LENGTH_TEXT =
+  'Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.'
 const NUDGE_HEAD = '[SYSTEM REMINDER - SELF-IMPROVEMENT NUDGE]\n'
 const NUDGE_TAIL =
   '\n- 쓰지 않는 것이 기본입니다. 일회성 작업이면 사용자에게 한 줄로 근거를 남기고 넘어갑니다.\n' +
@@ -264,10 +266,149 @@ test('instruction template accepts only AGENTS.md and CLAUDE.md paths within bou
         'missing header',
         { ...instructions(paths, 'Loaded AGENTS.md, /etc/CLAUDE.md', 'body'), text: 'body' },
       ],
-      ['oversized body', instructions(['/lab/work/AGENTS.md'], 'Loaded AGENTS.md', 'x'.repeat(110 * 1024))],
+      [
+        'above new byte limit',
+        instructions(['/lab/work/AGENTS.md'], 'Loaded AGENTS.md', 'x'.repeat(256 * 1024)),
+      ],
       [
         'missing time',
         { ...instructions(['/lab/work/AGENTS.md'], 'Loaded AGENTS.md', 'body'), time: undefined },
+      ],
+    ]
+    for (const [name, data] of cases) expectDelivered(db, name, data, holdNotice)
+  } finally {
+    db.close()
+  }
+})
+
+test('output limit continuation notice requires the exact time/text template', () => {
+  const db = fixture()
+  try {
+    expectDelivered(db, 'exact notice', { time: { created: 310 }, text: LENGTH_TEXT }, candidateFailure)
+    const cases: Array<[string, unknown]> = [
+      ['missing time', { text: LENGTH_TEXT }],
+      ['mismatched time', { time: { created: 311 }, text: LENGTH_TEXT }],
+      ['extra time key', { time: { created: 310, other: 1 }, text: LENGTH_TEXT }],
+      ['extra description', { time: { created: 310 }, text: LENGTH_TEXT, description: 'notice' }],
+      ['extra metadata', { time: { created: 310 }, text: LENGTH_TEXT, metadata: {} }],
+      ['missing final period', { time: { created: 310 }, text: LENGTH_TEXT.slice(0, -1) }],
+      ['truncated', { time: { created: 310 }, text: LENGTH_TEXT.slice(0, 40) }],
+      ['approximate wording', { time: { created: 310 }, text: LENGTH_TEXT.replace('smaller', 'small') }],
+      [
+        'different stop reason',
+        { time: { created: 310 }, text: LENGTH_TEXT.replace('length', 'max_tokens') },
+      ],
+      ['extra newline', { time: { created: 310 }, text: LENGTH_TEXT + '\n' }],
+    ]
+    for (const [name, data] of cases) expectDelivered(db, name, data, holdNotice)
+  } finally {
+    db.close()
+  }
+})
+
+test('large instruction messages require exact paths, boundaries and non-empty blocks', () => {
+  const db = fixture()
+  try {
+    const single = ['/lab/work/AGENTS.md']
+    expectDelivered(
+      db,
+      'large single path',
+      instructions(single, 'Loaded AGENTS.md', 'x'.repeat(110 * 1024)),
+      candidateFailure,
+    )
+
+    const paths = ['/lab/work/AGENTS.md', '/etc/CLAUDE.md']
+    const multi = instructions(paths, 'Loaded AGENTS.md, /etc/CLAUDE.md', 'y'.repeat(60 * 1024))
+    expect(Buffer.byteLength(multi.text)).toBeGreaterThan(100 * 1024)
+    expectDelivered(db, 'large multi path', multi, candidateFailure)
+
+    const header = 'Instructions from: /lab/work/AGENTS.md\n'
+    const exactBody = 'x'.repeat(256 * 1024 - Buffer.byteLength(header))
+    const exact = {
+      time: { created: 310 },
+      text: header + exactBody,
+      metadata: { instruction: { paths: single } },
+      description: 'Loaded AGENTS.md',
+    }
+    expect(Buffer.byteLength(exact.text)).toBe(256 * 1024)
+    expectDelivered(db, 'exactly 256KiB', exact, candidateFailure)
+    expectDelivered(db, '256KiB plus one byte', { ...exact, text: exact.text + 'x' }, holdNotice)
+
+    const budget = 256 * 1024 - Buffer.byteLength(header)
+    const okBody = '中'.repeat(Math.floor(budget / 3))
+    expect(okBody.length).toBeLessThan(256 * 1024)
+    expectDelivered(db, 'multibyte within byte limit', { ...exact, text: header + okBody }, candidateFailure)
+    const overBody = '中'.repeat(Math.floor((256 * 1024) / 3) + 1)
+    expect(overBody.length).toBeLessThan(256 * 1024)
+    expect(Buffer.byteLength(header + overBody)).toBeGreaterThan(256 * 1024)
+    expectDelivered(db, 'multibyte over byte limit', { ...exact, text: header + overBody }, holdNotice)
+
+    const big = 'z'.repeat(60 * 1024)
+    const base = instructions(paths, 'Loaded AGENTS.md, /etc/CLAUDE.md', big)
+    const secondHeader = 'Instructions from: /etc/CLAUDE.md\n'
+    const cases: Array<[string, unknown]> = [
+      ['empty single block', instructions(single, 'Loaded AGENTS.md', '')],
+      [
+        'empty second block',
+        {
+          ...base,
+          text: `Instructions from: /lab/work/AGENTS.md\n${big}\n\n${secondHeader}`,
+        },
+      ],
+      [
+        'extra header inside body',
+        instructions(single, 'Loaded AGENTS.md', `${big}\nInstructions from: /etc/CLAUDE.md\nmore`),
+      ],
+      [
+        'extra block header inside body',
+        instructions(single, 'Loaded AGENTS.md', `${big}\n\n${secondHeader}more`),
+      ],
+      [
+        'embedded receipt',
+        instructions(single, 'Loaded AGENTS.md', `${big}${JSON.parse(delivery('c')).text}`),
+      ],
+      ['NUL in body', instructions(single, 'Loaded AGENTS.md', `${big}\0`)],
+      [
+        'missing second block',
+        {
+          ...base,
+          text: `Instructions from: /lab/work/AGENTS.md\n${big}`,
+        },
+      ],
+      [
+        'extra block beyond paths',
+        {
+          ...instructions(single, 'Loaded AGENTS.md', big),
+          text: `Instructions from: /lab/work/AGENTS.md\n${big}\n\n${secondHeader}${big}`,
+        },
+      ],
+      [
+        'single newline boundary',
+        {
+          ...base,
+          text: `Instructions from: /lab/work/AGENTS.md\n${big}\n${secondHeader}${big}`,
+        },
+      ],
+      [
+        'spaced boundary',
+        {
+          ...base,
+          text: `Instructions from: /lab/work/AGENTS.md\n${big}\n\n  ${secondHeader}${big}`,
+        },
+      ],
+      [
+        'truncated second header',
+        {
+          ...base,
+          text: `Instructions from: /lab/work/AGENTS.md\n${big}\n\nInstructions from: /etc/CLAUDE`,
+        },
+      ],
+      [
+        'wrong second header path',
+        {
+          ...base,
+          text: `Instructions from: /lab/work/AGENTS.md\n${big}\n\nInstructions from: /etc/other.md\n${big}`,
+        },
       ],
     ]
     for (const [name, data] of cases) expectDelivered(db, name, data, holdNotice)

@@ -3,7 +3,7 @@ import { fixture, delivery } from './fixture.ts'
 import { rpc, type Query, type Result } from '../src/rpc.ts'
 import { Scope, Pool, events } from '../src/runtime.ts'
 import plugin from '../src/server.ts'
-import { chmodSync, mkdirSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { EventEmitter } from 'node:events'
 import type { Worker } from 'node:worker_threads'
 
@@ -130,26 +130,37 @@ test('live estimates vs published generations, isolation and identity loss', asy
   }
 })
 
-test('wrong version cannot activate a reader', async () => {
-  let preview!: (q: Query) => Promise<Result> | Result
-  const dispose = await plugin.setup({
-    app: { version: '2.6.5' },
-    options: {},
-    location: { directory: '/lab/work' },
-    rpc: {
-      async register(_, handlers) {
-        preview = handlers.preview
-        return { async dispose() {} }
-      },
-    },
-    event: {
-      subscribe() {
-        throw Error('unexpected subscription')
-      },
-    },
-  })
-  expect(await preview({})).toEqual({ status: 'unavailable', reason: 'offline' })
-  await dispose()
+test('only tested host versions activate a globally enabled reader', async () => {
+  const config = '/lab/home/.config/opencode/opencode.json'
+  mkdirSync('/lab/home/.config/opencode', { recursive: true })
+  writeFileSync(config, JSON.stringify({ plugins: ['/repo'] }))
+  try {
+    for (const version of ['2.6.5', '2.6.8', '2.6.7-dev', '2.6.70', '2.6.6', '2.6.7']) {
+      let subscriptions = 0
+      const dispose = await plugin.setup({
+        app: { version },
+        location: { directory: '/lab/work' },
+        rpc: {
+          async register() {
+            return { async dispose() {} }
+          },
+        },
+        event: {
+          subscribe() {
+            subscriptions++
+            return (async function* () {})()
+          },
+        },
+      })
+      try {
+        expect(subscriptions).toBe(version === '2.6.6' || version === '2.6.7' ? 1 : 0)
+      } finally {
+        await dispose()
+      }
+    }
+  } finally {
+    unlinkSync(config)
+  }
 })
 
 test('global enablement, stream loss, reader cancellation, reconnect and disposal', async () => {

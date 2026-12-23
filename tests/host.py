@@ -1,4 +1,4 @@
-"""Run the offline OpenCode 2.6.6 integration probe inside a bwrap sandbox."""
+"""Run the offline OpenCode integration probe inside a bwrap sandbox."""
 
 import argparse
 import os
@@ -11,13 +11,13 @@ from pathlib import Path
 
 def default_cli():
     root = Path.home() / ".local/share/rune-opencode.stable/cli"
-    matches = sorted(root.glob("2.6.6-*/opencode-cli"))
+    matches = sorted(root.glob("2.6.[67]-*/opencode-cli"))
     return matches[-1] if matches else None
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("cli", nargs="?", help="path to opencode-cli 2.6.6")
+    parser.add_argument("cli", nargs="?", help="path to opencode-cli 2.6.6 or 2.6.7")
     parser.add_argument("--keep", action="store_true", help="keep the run directory")
     parser.add_argument("--auto", action="store_true", help="also wait for a real automatic sweep")
     parser.add_argument("--package", type=Path, help="test the extracted package instead of the source tree")
@@ -31,7 +31,7 @@ def main():
     sandbox = Path(__file__).resolve().parent / "sandbox.py"
 
     if cli is None or not cli.is_file():
-        print("missing opencode-cli 2.6.6; pass its path as the first argument", file=sys.stderr)
+        print("missing opencode-cli 2.6.6 or 2.6.7; pass its path as the first argument", file=sys.stderr)
         return 2
     if not plugin.is_file():
         print(f"missing plugin entry: {plugin}", file=sys.stderr)

@@ -3,13 +3,14 @@ import { autoWait, fastMs, lagLimitMs, nextDelay, protectMs, regularMs } from '.
 import { capture, verify, type Identity } from './identity.ts'
 import { hasPending, readPermit, reserve } from './permit.ts'
 import type { Check } from './recycle-worker.ts'
+import type { HistoryMetrics } from './reader.ts'
 import { emptyMetrics, sweep, type BatchMetrics, type Mode, type Summary } from './sweep.ts'
 
 export type Stats = {
   batches: number
   sent: number
   confirmed: number
-  last: (BatchMetrics & { elapsedMs: number; summary: Summary }) | null
+  last: (BatchMetrics & HistoryMetrics & { elapsedMs: number; summary: Summary }) | null
 }
 
 export interface Sessions {
@@ -24,7 +25,7 @@ export interface Sessions {
 
 // A new worker for each sweep pins one database for the whole operation. It
 // handles only reads, with exactly one request outstanding at any time.
-function checks(directory: string) {
+function checks(directory: string, history: HistoryMetrics) {
   const base = capture()
   const worker = new Worker(new URL('./recycle-worker.ts', import.meta.url))
   let failed = false
@@ -36,11 +37,13 @@ function checks(directory: string) {
     receive = reject = undefined
   }
   worker.on('error', fail).once('exit', fail)
-  worker.on('message', (msg: { base: Identity; value: unknown } | null) => {
+  worker.on('message', (msg: { base: Identity; value: unknown; history: HistoryMetrics } | null) => {
     if (!msg || !receive) return fail()
     try {
       verify(base)
       verify(msg.base)
+      history.historyRows = msg.history.historyRows
+      history.historyBytes = msg.history.historyBytes
       receive(msg.value)
       receive = reject = undefined
     } catch {
@@ -121,12 +124,13 @@ export function executor(
     const generation = revision
     const allowed = () => !signal?.aborted && generation === revision && permit()?.stamp === auth.stamp
     const metrics = emptyMetrics()
+    const history = { historyRows: 0, historyBytes: 0 }
     const started = time.now()
     lock.held = active = true
     let reader: ReturnType<typeof checks> | undefined
     last = blank(mode, 'running', 'none')
     try {
-      const worker = (reader = checks(directory))
+      const worker = (reader = checks(directory, history))
       const result = await sweep(
         mode,
         cursor[mode],
@@ -179,7 +183,7 @@ export function executor(
     stats.batches++
     stats.sent += last.sent
     stats.confirmed += last.confirmed
-    stats.last = { ...metrics, elapsedMs: Math.round(time.now() - started), summary: last }
+    stats.last = { ...metrics, ...history, elapsedMs: Math.round(time.now() - started), summary: last }
     return { ...last }
   }
   // Never carry a shorter delay across a permission change, disconnect, move or

@@ -115,11 +115,22 @@ function validStats(v: unknown) {
   if (!uint(batches) || !uint(sent) || !uint(confirmed) || confirmed > sent) return false
   if (batches === 0) return last === null && sent === 0
   const reasons = ['ancestorBusy', 'ineligible', 'ownership', 'changed']
-  const numbers = [...reasons, 'prepared', 'pageMs', 'recheckMs', 'removeMs', 'elapsedMs']
+  const numbers = [
+    ...reasons,
+    'prepared',
+    'pageMs',
+    'recheckMs',
+    'removeMs',
+    'elapsedMs',
+    'historyRows',
+    'historyBytes',
+    'noticeHolds',
+  ]
   if (!exact(last, [...numbers, 'backlog', 'summary']) || !numbers.every((k) => uint(last[k]))) return false
   const s = last.summary
   return (
     typeof last.backlog === 'boolean' &&
+    Number(last.noticeHolds) <= Number(last.ineligible) &&
     validSummary(s) &&
     s.mode !== 'preview' &&
     ['idle', 'stopped', 'blocked'].includes(s.state) &&

@@ -62,7 +62,7 @@ function local(ctx: Context) {
   const { directory, workspaceID } = ctx.location
   try {
     return (
-      ctx.app.version === '2.6.6' &&
+      (ctx.app.version === '2.6.6' || ctx.app.version === '2.6.7') &&
       workspaceID == null &&
       !Object.keys(ctx.options ?? {}).length &&
       isAbsolute(directory) &&

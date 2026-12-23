@@ -117,10 +117,13 @@ test('guarded execution, concurrent requests, lost result and recovery across re
       batches: 1,
       sent: 1,
       confirmed: 1,
-      last: { summary: { confirmed: 1 }, prepared: 1, backlog: false },
+      last: { summary: { confirmed: 1 }, prepared: 1, backlog: false, historyRows: 2, noticeHolds: 0 },
     })
     const validate = rpc.methods.stats.output['~standard'].validate
     expect(validate(done)).toHaveProperty('value')
+    expect(done.last!.historyBytes).toBeGreaterThan(0)
+    for (const change of [{ historyRows: -1 }, { historyBytes: 0.5 }, { noticeHolds: 1 }])
+      expect(validate({ ...done, last: { ...done.last, ...change } })).toHaveProperty('issues')
     expect(
       validate({ ...done, last: { ...done.last, summary: { ...done.last!.summary, mode: 'preview' } } }),
     ).toHaveProperty('issues')
