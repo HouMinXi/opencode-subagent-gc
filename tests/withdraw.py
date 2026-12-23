@@ -12,7 +12,18 @@ root = Path(__file__).resolve().parents[1]
 schedule = "automatic sweeps use fresh approval"
 stats = "guarded execution, concurrent"
 tail = "incomplete tail cannot request"
+plan = "page and final check use ordered id lookups"
 cases = [
+    ("reader", "+c.workspace_id is null", "c.workspace_id is null", "plan", plan),
+    (
+        "reader",
+        "ancestor a cross join session_v2 s",
+        "session_v2 s join ancestor a",
+        "plan",
+        plan,
+    ),
+    ("reader", "+c.workspace_id is null", "1", "paging", "indexed pages exclude foreign rows"),
+    ("reader", "s.workspace_id is null", "1", "paging", "indexed recheck rejects changes"),
     ("reader", "pending.add(id)", "void id", "reader", "independent vetoes"),
     *[
         ("runtime", f"'{event}',", "", "runtime", "live estimates")

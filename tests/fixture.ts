@@ -29,6 +29,14 @@ export function fixture() {
   return db
 }
 
+export function indexedFixture() {
+  const db = fixture()
+  db.exec(`create index by_workspace on session_v2(workspace_id);
+    create index by_project on session_v2(project_id);
+    create index by_parent on session_v2(parent_id, time_updated);`)
+  return db
+}
+
 export function delivery(childID: string, state = 'error') {
   return JSON.stringify({
     metadata: { source: 'subagent', childID, state },

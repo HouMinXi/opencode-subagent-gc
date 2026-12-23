@@ -91,6 +91,9 @@ type Row = Omit<Evidence, 'related' | 'busy'> & {
 
 // UNION bounds the walk even with a cycle. A valid chain reaches a root
 // without leaving the child's local directory or project.
+// CROSS JOIN keeps the ancestor ID on the outside of each lookup. Unary +
+// excludes the low-selectivity workspace index from SQLite's page plan;
+// IS NULL still rejects every non-null workspace, regardless of affinity.
 const rows = `select c.id childID, c.parent_id parent, c.fork_session_id fork,
   c.project_id projectID, c.workspace_id workspace,
   c.time_busy busyAt, c.time_idle idleAt, c.idle_outcome outcome, c.time_updated updated,
@@ -104,7 +107,7 @@ const rows = `select c.id childID, c.parent_id parent, c.fork_session_id fork,
     and not exists(select 1 from session_v2 where parent_id=c.id)
     and c.id not in (select fork_session_id from session_v2 where fork_session_id is not null)
     and exists(with recursive ancestor(id) as (
-      select c.parent_id union select s.parent_id from session_v2 s join ancestor a on s.id=a.id
+      select c.parent_id union select s.parent_id from ancestor a cross join session_v2 s on s.id=a.id
       where s.id<>'' and s.directory=c.directory and s.project_id=c.project_id and s.workspace_id is null
     ) select 1 from ancestor where id is null)) related,
   (c.time_suspended is not null or c.time_compacting is not null or c.doorbell is not 0 or c.resume_attempts is not 0
@@ -112,7 +115,7 @@ const rows = `select c.id childID, c.parent_id parent, c.fork_session_id fork,
     or exists(select 1 from job where session_id=c.id or child_session_id=c.id)) busy
   from session_v2 c left join session_message m on m.session_id=c.id and m.seq=(
     select max(seq) from session_message where session_id=c.id)
-  where c.directory=? and c.workspace_id is null and c.parent_id is not null and `
+  where c.directory=? and +c.workspace_id is null and c.parent_id is not null and `
 
 // SQLite text functions can stop at NUL. Check the bytes before projecting a
 // header. Reject duplicate keys rather than mixing SQLite and JS key selection.

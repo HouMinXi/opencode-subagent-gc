@@ -18,11 +18,11 @@ OpenCode 2.6.6 的本地子会话清理插件。默认只预览。需要时，�
 
 仅支持 Linux、OpenCode `2.6.6`、默认本地数据目录和用户全局配置中的绝对包目录。请使用本地文件系统，不支持远程工作区或自定义数据库。不要在同一数据库上同时运行多个执行实例。只在可信环境中使用；同账号程序可以更改用户配置，其他插件也可操作会话。
 
-在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.2` 发布到公共 npm 后适用：
+在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.3` 发布到公共 npm 后适用：
 
 ```sh
-npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.2" opencode-subagent-gc@0.1.0-beta.2
-realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.2/node_modules/opencode-subagent-gc"
+npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.3" opencode-subagent-gc@0.1.0-beta.3
+realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.3/node_modules/opencode-subagent-gc"
 ```
 
 也可以从已核验的 npm 压缩包解包到自己的新目录。确认该目录有 `package.json` 和 `src/server.ts`。把目录的真实绝对路径作为字符串加入 `~/.config/opencode/opencode.json` 的 `plugins` 数组，保留原有配置。不要只写文件路径、项目配置、软链或包名。不要把本插件配置为自动更新。
@@ -152,15 +152,15 @@ python3 tests/unit.py run tests/readonly/observe.ts
 python3 tests/host.py
 ```
 
-第一条运行判定、文件身份、查询和故障恢复测试。以下是本版本在 Linux 上的一次运行结果，耗时随机器负载变化。
+第一条运行判定、文件身份、查询和故障恢复测试。请核对 Bun 输出中的用例数和失败数。分页测试使用与宿主相同的工作区、项目和父级索引，检查按会话编号翻页和逐级查找祖先的路径。
 
-执行命令：`python3 tests/unit.py`。共 108 项，108 通过，0 失败，0 跳过，耗时 21.97 秒。
+执行命令：`python3 tests/unit.py`。以下为本版本在 Linux 上的一次运行记录：共 111 项，111 通过，0 失败，0 跳过，耗时 26.87 秒。
 
 ```text
- 108 pass
+ 111 pass
  0 fail
- 132733 expect() calls
-Ran 108 tests across 17 files. [21.97s]
+ 132784 expect() calls
+Ran 111 tests across 19 files. [26.87s]
 ```
 
 第二条在临时副本逐项撤掉通知、订阅、祖先检查、调速许可、计时与统计等保护。
