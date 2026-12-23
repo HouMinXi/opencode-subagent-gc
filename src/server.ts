@@ -24,9 +24,23 @@ interface Context {
     ): Promise<{ dispose(): Promise<void> }>
   }
 }
-// Bun may re-evaluate the entry point for each location or config reload.
-const key = Symbol.for('opencode-subagent-gc.pool.v1')
-const pool = ((globalThis as typeof globalThis & { [key]?: Pool })[key] ??= new Pool())
+// Worker factories belong to one installation. Unlike the execution lock
+// and cooldown in execution.ts, only the registry spans plugin versions.
+const key = Symbol.for('opencode-subagent-gc.pools.v1')
+const pools = ((globalThis as typeof globalThis & { [key]?: Map<string, Pool> })[key] ??= new Map<
+  string,
+  Pool
+>())
+
+function openScope(directory: string) {
+  const path = import.meta.path
+  let pool = pools.get(path)
+  if (!pool) {
+    pool = new Pool(undefined, () => pools.delete(path))
+    pools.set(path, pool)
+  }
+  return new Scope(directory, pool)
+}
 
 // The V2 context has no config provenance. Require an explicit local entry
 // in the user's global file, never merely an entry from the project.
@@ -78,7 +92,7 @@ function local(ctx: Context) {
 export default {
   id: rpc.id,
   async setup(ctx: Context) {
-    const scope = local(ctx) ? new Scope(ctx.location.directory, pool) : undefined
+    const scope = local(ctx) ? openScope(ctx.location.directory) : undefined
     let controller: AbortController | undefined
     let retry: ReturnType<typeof setTimeout> | undefined
     let closed = false

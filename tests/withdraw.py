@@ -13,7 +13,17 @@ schedule = "automatic sweeps use fresh approval"
 stats = "guarded execution, concurrent"
 tail = "incomplete tail cannot request"
 plan = "page and final check use ordered id lookups"
+upgrade = "hot upgrades isolate preview workers"
 cases = [
+    ("server", "const path = import.meta.path", "const path = 'shared'", "upgrade", upgrade),
+    ("server", "const path = import.meta.path", "const path = import.meta.path + directory", "upgrade", upgrade),
+    ("server", "pools.delete(path)", "false", "upgrade", upgrade),
+    ("server", "pools.delete(path)", "pools.clear()", "upgrade", upgrade),
+    ("runtime", "if (!this.scopes.size) this.onIdle?.()", "this.onIdle?.()", "runtime", "expired reads quarantine"),
+    ("runtime", "if (this.worker) return this.stop()", "this.onIdle?.(); if (this.worker) return this.stop()", "runtime", "expired reads quarantine"),
+    ("execution", "'opencode-subagent-gc.executing.v1'", "import.meta.path", "upgrade", upgrade),
+    ("execution", "'opencode-subagent-gc.executing.v1'", "import.meta.path", "scheduling", schedule),
+    ("execution", "if (lock.held) return", "if (false) return", "upgrade", upgrade),
     (
         "server",
         "ctx.app.version === '2.6.7'",

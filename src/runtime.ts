@@ -65,7 +65,10 @@ export class Pool {
   private worker?: Worker
   private base?: Identity
   private stopping?: Promise<void>
-  constructor(private start = () => new Worker(new URL('./worker.ts', import.meta.url))) {}
+  constructor(
+    private start = () => new Worker(new URL('./worker.ts', import.meta.url)),
+    private onIdle?: () => void,
+  ) {}
 
   check() {
     if (this.stopping) return false
@@ -115,6 +118,7 @@ export class Pool {
             this.worker = undefined
             if (!this.stopping) this.reset()
             this.stopping = undefined
+            if (!this.scopes.size) this.onIdle?.()
           })
         }
         const request = scope.request(scan)
@@ -135,8 +139,10 @@ export class Pool {
 
   release(scope: Scope) {
     this.ready.delete(scope)
-    this.scopes.delete(scope)
-    if (!this.scopes.size) return this.stop()
+    if (!this.scopes.delete(scope) || this.scopes.size) return
+    // A timed-out shutdown still owns this slot until the worker exits.
+    if (this.worker) return this.stop()
+    this.onIdle?.()
   }
 
   private reset() {

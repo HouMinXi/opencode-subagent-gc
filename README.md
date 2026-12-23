@@ -20,11 +20,15 @@ OpenCode 2.6.6 和 2.6.7 的本地子会话清理插件。默认只预览。需�
 
 在 OpenCode `2.6.7` 上，升级到本版后，原有的有效自动回收许可会重新生效，包括符合条件的历史子会话。如果不希望恢复自动回收，请在升级前撤销许可。旧版 `beta.3` 在该宿主上即使显示 `active` 也不会扫描或回收。
 
-在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.4` 发布到公共 npm 后适用：
+**升级时请用新的版本目录，不要原地覆盖文件。** 从 beta.3 热切换到 beta.4 后，预览可能仍用旧规则。即使预览显示“通知不足”，新版执行器仍可能回收该目标。
+
+从 beta.5 起，同一进程内各安装路径分别管理预览线程池。同一安装下的工作目录共用一个池。最后一个实例卸载且线程退出后，插件会释放该池。各版本仍共用执行锁和自动回收冷却时间。预览只反映扫描时的状态，执行前仍会独立复查。
+
+在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.5` 发布到公共 npm 后适用：
 
 ```sh
-npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.4" opencode-subagent-gc@0.1.0-beta.4
-realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.4/node_modules/opencode-subagent-gc"
+npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.5" opencode-subagent-gc@0.1.0-beta.5
+realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.5/node_modules/opencode-subagent-gc"
 ```
 
 也可以从已核验的 npm 压缩包解包到自己的新目录。确认该目录有 `package.json` 和 `src/server.ts`。把目录的真实绝对路径作为字符串加入 `~/.config/opencode/opencode.json` 的 `plugins` 数组，保留原有配置。不要只写文件路径、项目配置、软链或包名。不要把本插件配置为自动更新。
@@ -164,13 +168,15 @@ python3 tests/host.py
 
 历史通知测试还会通过另一个连接修改同一序号的回执，验证下一页不再使用旧证据。
 
-执行命令：`python3 tests/unit.py`。以下为本版本在 Linux 上的一次运行记录：共 121 项，121 通过，0 失败，0 跳过，耗时 23.52 秒。
+热升级测试在同一进程加载两份插件，用一条旧版不识别的续写提示区分两套预览规则。它还检查同一路径重复加载时只启动一个预览线程，以及旧版持有执行锁时新版拒绝发起第二批回收。
+
+执行命令：`python3 tests/unit.py`。以下为本版本在 Linux 上的一次运行记录：共 122 项，122 通过，0 失败，0 跳过，耗时 23.90 秒。
 
 ```text
- 121 pass
+ 122 pass
  0 fail
- 132866 expect() calls
-Ran 121 tests across 20 files. [23.52s]
+ 132884 expect() calls
+Ran 122 tests across 21 files. [23.90s]
 ```
 
 第二条在临时副本逐项撤掉通知、订阅、祖先检查、调速许可、计时与统计等保护。

@@ -253,10 +253,14 @@ test('expired reads quarantine the shared worker, queued expiry stays local', as
     }
   }
   const worker = new Stuck()
-  const pool = new Pool(() => {
-    starts++
-    return worker as unknown as Worker
-  })
+  let retired = 0
+  const pool = new Pool(
+    () => {
+      starts++
+      return worker as unknown as Worker
+    },
+    () => retired++,
+  )
   const a = new Scope('a', pool),
     b = new Scope('b', pool)
   const running = a.query({})
@@ -276,9 +280,12 @@ test('expired reads quarantine the shared worker, queued expiry stays local', as
   await b.dispose()
   expect(performance.now() - time).toBeLessThan(2500)
   expect(forced).toBe(1)
+  expect(retired).toBe(0)
   const fresh = new Scope('a', pool)
   expect(fresh.query({}).status).toBe('unavailable')
   expect(starts).toBe(1)
   worker.emit('exit', 0)
+  expect(retired).toBe(0)
   await fresh.dispose()
+  expect(retired).toBe(1)
 })

@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { chmodSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { executor } from '../src/execution.ts'
 import { delivery, fixture } from './fixture.ts'
 
@@ -97,6 +97,7 @@ test('automatic sweeps use fresh approval, back off on pressure, and share their
     await current.fire()
   }
   let gc = create()
+  const peerRoot = mkdtempSync('/tmp/cooldown-')
   try {
     db.transaction(() => {
       for (let i = 2; i <= 226; i++) {
@@ -176,7 +177,10 @@ test('automatic sweeps use fresh approval, back off on pressure, and share their
     expect(queued!.ms).toBe(300000)
     const primary = queued!
     queued = undefined
-    const peer = create()
+    // Another installation must honor the first one's last automatic sweep.
+    cpSync(import.meta.dir + '/../src', peerRoot + '/src', { recursive: true })
+    const otherInstall: typeof import('../src/execution.ts') = await import(peerRoot + '/src/execution.ts')
+    const peer = otherInstall.executor(directory, sessions, () => true, clock)
     peer.schedule()
     const contender = queued!
     queued = undefined
@@ -228,6 +232,7 @@ test('automatic sweeps use fresh approval, back off on pressure, and share their
   } finally {
     gc.close()
     db.close()
+    rmSync(peerRoot, { recursive: true })
     for (const p of [pending, `${config}/opencode-subagent-gc.json`]) rmSync(p, { force: true })
   }
 }, 15000)
