@@ -12,7 +12,6 @@ export const events = [
   'archived',
   'unarchived',
   'renamed',
-  'message.content.updated',
   'model.selected',
   'agent.selected',
   'permissions',

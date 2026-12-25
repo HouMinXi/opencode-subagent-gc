@@ -24,11 +24,11 @@ OpenCode 2.6.6 和 2.6.7 的本地子会话清理插件。默认只预览。需�
 
 从 beta.5 起，同一进程内各安装路径分别管理预览线程池。同一安装下的工作目录共用一个池。最后一个实例卸载且线程退出后，插件会释放该池。各版本仍共用执行锁和自动回收冷却时间。预览只反映扫描时的状态，执行前仍会独立复查。
 
-在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.6` 发布到公共 npm 后适用：
+在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.7` 发布到公共 npm 后适用：
 
 ```sh
-npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.6" opencode-subagent-gc@0.1.0-beta.6
-realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.6/node_modules/opencode-subagent-gc"
+npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.7" opencode-subagent-gc@0.1.0-beta.7
+realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.7/node_modules/opencode-subagent-gc"
 ```
 
 也可以从已核验的 npm 压缩包解包到自己的新目录。确认该目录有 `package.json` 和 `src/server.ts`。把目录的真实绝对路径作为字符串加入 `~/.config/opencode/opencode.json` 的 `plugins` 数组，保留原有配置。不要只写文件路径、项目配置、软链或包名。不要把本插件配置为自动更新。
@@ -90,6 +90,8 @@ opencode api post '/api/rpc/opencode-subagent-gc/status?location%5Bdirectory%5D=
 ```sh
 opencode api post '/api/rpc/opencode-subagent-gc/maintenance?location%5Bdirectory%5D=%2Fwork%2Fproject' --data '{"input":{"confirm":"one-batch"}}'
 ```
+
+`status` reports `state: "disabled"` with a specific `reason` (`config-missing`, `entry-missing`, `config-unsafe`, `config-unreadable`, `config-override`, `host-version`, `remote-workspace`, `plugin-options`, `directory`) when the plugin's global config or host eligibility gate is not met, instead of reporting `idle/none`. Global config lookup checks both `~/.config/opencode/opencode.json` and `~/.config/opencode/opencode.jsonc` (skipping only absent files and failing closed on symlinks, group/world-writable files, or unparsable files). RPC callers should pass `location[directory]` matching the target working directory. Global config parsing is memoized by `lstat` file and directory fingerprint (`ino`, `size`, `mtimeMs`, `ctimeMs`, `mode`, plus override env vars) so unchanged sweeps avoid repeated content reads and JSON parses while edits, `chmod`, renames or added/removed `.json`/`.jsonc` files invalidate immediately on the next check with no time grace window; permit files are never cached, so revoking a permit file blocks immediately.
 
 检查 `output`。`mode` 是当前许可，`state` 为 `disabled`、`idle`、`running`、`stopped` 或 `blocked`。`reason` 给出原因。并发维护请求可能只返回 `busy`。
 

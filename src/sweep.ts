@@ -7,7 +7,23 @@ export type Mode = 'auto' | 'maintenance'
 export type Summary = {
   state: 'disabled' | 'idle' | 'running' | 'stopped' | 'blocked'
   mode: Mode | 'preview'
-  reason: 'permission' | 'none' | 'cancelled' | 'occupied' | 'deadline' | 'check' | 'pending'
+  reason:
+    | 'permission'
+    | 'none'
+    | 'cancelled'
+    | 'occupied'
+    | 'deadline'
+    | 'check'
+    | 'pending'
+    | 'config-override'
+    | 'config-unsafe'
+    | 'config-unreadable'
+    | 'config-missing'
+    | 'entry-missing'
+    | 'host-version'
+    | 'remote-workspace'
+    | 'plugin-options'
+    | 'directory'
   examined: number
   skipped: number
   sent: number
