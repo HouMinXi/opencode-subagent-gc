@@ -20,11 +20,15 @@ OpenCode 2.6.6 和 2.6.7 的本地子会话清理插件。默认只预览。需�
 
 在 OpenCode `2.6.7` 上，升级到本版后，原有的有效自动回收许可会重新生效，包括符合条件的历史子会话。如果不希望恢复自动回收，请在升级前撤销许可。旧版 `beta.3` 在该宿主上即使显示 `active` 也不会扫描或回收。
 
-在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.4` 发布到公共 npm 后适用：
+**升级时请用新的版本目录，不要原地覆盖文件。** 从 beta.3 热切换到 beta.4 后，预览可能仍用旧规则。即使预览显示“通知不足”，新版执行器仍可能回收该目标。
+
+从 beta.5 起，同一进程内各安装路径分别管理预览线程池。同一安装下的工作目录共用一个池。最后一个实例卸载且线程退出后，插件会释放该池。各版本仍共用执行锁和自动回收冷却时间。预览只反映扫描时的状态，执行前仍会独立复查。
+
+在自己可控的全新目录中安装，固定版本并禁用安装脚本。以下命令仅在 `0.1.0-beta.7` 发布到公共 npm 后适用：
 
 ```sh
-npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.4" opencode-subagent-gc@0.1.0-beta.4
-realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.4/node_modules/opencode-subagent-gc"
+npm install --ignore-scripts --no-audit --no-fund --registry=https://registry.npmjs.org/ --prefix "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.7" opencode-subagent-gc@0.1.0-beta.7
+realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.7/node_modules/opencode-subagent-gc"
 ```
 
 也可以从已核验的 npm 压缩包解包到自己的新目录。确认该目录有 `package.json` 和 `src/server.ts`。把目录的真实绝对路径作为字符串加入 `~/.config/opencode/opencode.json` 的 `plugins` 数组，保留原有配置。不要只写文件路径、项目配置、软链或包名。不要把本插件配置为自动更新。
@@ -57,11 +61,11 @@ realpath "$HOME/.local/share/opencode-subagent-gc/0.1.0-beta.4/node_modules/open
 
 **表 1：自动回收的等待时间**（数据来源：`src/cadence.ts` 和 `src/execution.ts`，均为调度规则，不是实测耗时）
 
-| 自动批次结束后的条件 | 下次等待 |
-| --- | --- |
-| 正常结束，发出并确认 5 个，归属及复查均无跳过，当前页还看见其他候选 | 2 分钟 |
-| 批次耗时达到 1 秒、定时器迟到至少 50 毫秒、执行检查停批或结果不明 | 10 分钟，优先于加速 |
-| 其他情况，包括整页繁忙、未满额或只知道 `more=true` | 5 分钟 |
+| 自动批次结束后的条件                                                | 下次等待            |
+| ------------------------------------------------------------------- | ------------------- |
+| 正常结束，发出并确认 5 个，归属及复查均无跳过，当前页还看见其他候选 | 2 分钟              |
+| 批次耗时达到 1 秒、定时器迟到至少 50 毫秒、执行检查停批或结果不明   | 10 分钟，优先于加速 |
+| 其他情况，包括整页繁忙、未满额或只知道 `more=true`                  | 5 分钟              |
 
 这些是本地压力信号，不直接测量用户请求延迟。加速定时器迟到至少 50 毫秒时跳过该轮，等待 10 分钟。许可变更、移动或事件流断开会使已安排的加速失效。未确认凭据仍然阻止删除，等待结束不等于自动解锁。不会补发错过的批次。
 
@@ -87,6 +91,8 @@ opencode api post '/api/rpc/opencode-subagent-gc/status?location%5Bdirectory%5D=
 opencode api post '/api/rpc/opencode-subagent-gc/maintenance?location%5Bdirectory%5D=%2Fwork%2Fproject' --data '{"input":{"confirm":"one-batch"}}'
 ```
 
+`status` reports `state: "disabled"` with a specific `reason` (`config-missing`, `entry-missing`, `config-unsafe`, `config-unreadable`, `config-override`, `host-version`, `remote-workspace`, `plugin-options`, `directory`) when the plugin's global config or host eligibility gate is not met, instead of reporting `idle/none`. Global config lookup checks both `~/.config/opencode/opencode.json` and `~/.config/opencode/opencode.jsonc` (skipping only absent files and failing closed on symlinks, group/world-writable files, or unparsable files). RPC callers should pass `location[directory]` matching the target working directory. Global config parsing is memoized by `lstat` file and directory fingerprint (`ino`, `size`, `mtimeMs`, `ctimeMs`, `mode`, plus override env vars) so unchanged sweeps avoid repeated content reads and JSON parses while edits, `chmod`, renames or added/removed `.json`/`.jsonc` files invalidate immediately on the next check with no time grace window; permit files are never cached, so revoking a permit file blocks immediately.
+
 检查 `output`。`mode` 是当前许可，`state` 为 `disabled`、`idle`、`running`、`stopped` 或 `blocked`。`reason` 给出原因。并发维护请求可能只返回 `busy`。
 
 `examined` 为处理数，`skipped` 为跳过数，`sent` 为发出数，`confirmed` 为确认数，`unknown` 为未确认数。`confirmed` 只核实目标已消失，父会话和原回执仍在。它不统计或排除连带删除。
@@ -95,22 +101,24 @@ opencode api post '/api/rpc/opencode-subagent-gc/maintenance?location%5Bdirector
 
 ### 区分忙碌、未到期和实际回收
 
-同一目录下用空对象调用 `stats`，只读，不启动扫描。`batches`、`sent`、`confirmed` 分别累计本实例已结束的执行批次、发出数和确认数。包括自动和维护，不含未通过入口许可、已有未确认凭据、并发拒绝或正在执行的批次。卸载后清零。旧的 `status` 和 `preview` 返回格式不变。
+同一目录下用空对象调用 `stats`，只读，不启动扫描。`batches`、`sent`、`confirmed` 分别累计本实例已结束的执行批次、发出数和确认数。包括自动和维护，不含未通过入口许可、已有未确认凭据、并发拒绝或正在执行的批次。实例卸载后这三个数清零。`status` 和 `preview` 返回格式不变。
+
+从 beta.6 起，`stats.process` 单独累计共享同一全局对象的进程内、同一工作目录的已结束批次，包括不同安装路径的实例。该目录首次结束批次前或被淘汰后为 `null`，直到下一次批次结束。没有宿主会话接口的实例返回 `null`，包括初始化时未通过宿主版本、本地目录或全局配置检查的实例。热加载后的新实例可以读取此前保留的累计值。非空时返回 `epoch`、`batches`、`sent`、`confirmed`。热加载不会清空这些计数。交接时仍在执行的批次由原实例结束时计入一次。只保留最近结束过批次的 64 个目录，查询不会延长保留时间。进程重启或目录被淘汰后，下一次结束批次会生成新的 `epoch`。只在标记相同时计算差值。旧版本的批次不会补记。统计不写磁盘，不影响冷却和回收判定。
 
 `last` 在第一批结束前为 `null`，之后含该批的 `summary` 及下列字段：
 
 **表 2：最近一批的统计字段**（数据来源：`src/sweep.ts` 和 `src/execution.ts`）
 
-| 字段 | 含义 |
-| --- | --- |
-| `ancestorBusy` | 分页时祖先忙，跳过的相关行。未读取这些行的通知，不能说它们都已到期。 |
-| `noticeHolds` | 已处理行中因回执证据不足暂缓的数量，包含在 `ineligible` 内，不重复计入跳过总数。 |
-| `historyRows`、`historyBytes` | 执行初筛和删除前复查从父级历史取回的行数和证据字段的 UTF-8 字节数。含重复读取和预读页尾，不含预览、收件箱或删除后单条确认。只累计工作线程已返回的读取，不是磁盘读量。 |
-| `ineligible` | 其他未通过初筛的行，例如等待一小时或缺少回执。 |
-| `ownership`、`changed` | 宿主归属不符、最终复查未通过的行。四类跳过数之和等于 `summary.skipped`。 |
-| `prepared` | 成功创建的删除凭据数，可能因复查未通过而大于发出数。 |
-| `elapsedMs`、`pageMs`、`recheckMs`、`removeMs` | 批次总耗时、分页、最终复查和删除调用的累计毫秒数。总耗时还包括凭据、归属和结果核对。 |
-| `backlog` | 自动批次用满额度时，本页还有初筛通过的目标。不是下一批的删除许可。 |
+| 字段                                           | 含义                                                                                                                                                                  |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ancestorBusy`                                 | 分页时祖先忙，跳过的相关行。未读取这些行的通知，不能说它们都已到期。                                                                                                  |
+| `noticeHolds`                                  | 已处理行中因回执证据不足暂缓的数量，包含在 `ineligible` 内，不重复计入跳过总数。                                                                                      |
+| `historyRows`、`historyBytes`                  | 执行初筛和删除前复查从父级历史取回的行数和证据字段的 UTF-8 字节数。含重复读取和预读页尾，不含预览、收件箱或删除后单条确认。只累计工作线程已返回的读取，不是磁盘读量。 |
+| `ineligible`                                   | 其他未通过初筛的行，例如等待一小时或缺少回执。                                                                                                                        |
+| `ownership`、`changed`                         | 宿主归属不符、最终复查未通过的行。四类跳过数之和等于 `summary.skipped`。                                                                                              |
+| `prepared`                                     | 成功创建的删除凭据数，可能因复查未通过而大于发出数。                                                                                                                  |
+| `elapsedMs`、`pageMs`、`recheckMs`、`removeMs` | 批次总耗时、分页、最终复查和删除调用的累计毫秒数。总耗时还包括凭据、归属和结果核对。                                                                                  |
+| `backlog`                                      | 自动批次用满额度时，本页还有初筛通过的目标。不是下一批的删除许可。                                                                                                    |
 
 预览仍按子会话自身的状态、关系和通知判断。执行时按页检查完整祖先链，忙碌家族不必逐个查宿主、写凭据。这个检查只能让目标暂缓，不能让目标直接获准删除。每次删除前仍重新核实目标、回执和所有祖先。
 
@@ -164,13 +172,15 @@ python3 tests/host.py
 
 历史通知测试还会通过另一个连接修改同一序号的回执，验证下一页不再使用旧证据。
 
-执行命令：`python3 tests/unit.py`。以下为本版本在 Linux 上的一次运行记录：共 121 项，121 通过，0 失败，0 跳过，耗时 23.52 秒。
+热升级测试在同一进程加载两份插件，用一条旧版不识别的续写提示区分两套预览规则。它还检查同一路径重复加载时只启动一个预览线程，以及旧版持有执行锁时新版拒绝发起第二批回收。
+
+执行命令：`python3 tests/unit.py`。以下为本版本在 Linux 上的一次运行记录：共 123 项，123 通过，0 失败，0 跳过，耗时 25.70 秒。
 
 ```text
- 121 pass
+ 123 pass
  0 fail
- 132866 expect() calls
-Ran 121 tests across 20 files. [23.52s]
+ 132975 expect() calls
+Ran 123 tests across 21 files. [25.70s]
 ```
 
 第二条在临时副本逐项撤掉通知、订阅、祖先检查、调速许可、计时与统计等保护。
